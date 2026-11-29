@@ -224,7 +224,10 @@ async fn greenmail_covers_send_search_folders_and_accounts() {
         .call(json!({"action": "list", "account": "it", "uid": inbox_uid}))
         .await
         .unwrap();
-    assert_eq!(listed["attachments"][0]["filename"], format!("mcp-mail-{stamp}.txt"));
+    assert_eq!(
+        listed["attachments"][0]["filename"],
+        format!("mcp-mail-{stamp}.txt")
+    );
 
     let draft = messages
         .call(json!({
@@ -368,7 +371,11 @@ async fn greenmail_covers_send_search_folders_and_accounts() {
         })
         .await
         .unwrap();
-    let uids: Vec<u64> = both.messages.iter().map(|message| message["uid"].as_u64().unwrap()).collect();
+    let uids: Vec<u64> = both
+        .messages
+        .iter()
+        .map(|message| message["uid"].as_u64().unwrap())
+        .collect();
     assert!(uids.len() >= 2);
     messages
         .call(json!({
@@ -403,7 +410,11 @@ async fn greenmail_covers_send_search_folders_and_accounts() {
         .await
         .unwrap();
     assert!(moved.total >= 2);
-    let moved_uids: Vec<u64> = moved.messages.iter().map(|message| message["uid"].as_u64().unwrap()).collect();
+    let moved_uids: Vec<u64> = moved
+        .messages
+        .iter()
+        .map(|message| message["uid"].as_u64().unwrap())
+        .collect();
     messages
         .call(json!({
             "action": "delete",

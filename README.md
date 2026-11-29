@@ -144,38 +144,50 @@ The command prints the sign-in URL on stderr, opens a browser, and receives the 
 
 ## Tools
 
-`messages` works on one message or a set. `folder` is the mailbox that holds the message (default `INBOX`). Reading needs `uid`. `mark`, `move`, `delete`, `archive`, and `spam` take `uid` or an array `uids`.
+Each action is its own tool. `folder` is the mailbox that holds the message (default `INBOX`). Reading needs `uid`. `mark_messages`, `move_messages`, `delete_messages`, `archive_messages`, and `spam_messages` take `uid` or an array `uids`.
 
-| action | What it does |
+| Tool | What it does |
 | --- | --- |
-| `list` | IMAP SEARCH. Filters: `from`, `to`, `cc`, `subject`, `body`, `text`, `since`, `before` (`YYYY-MM-DD`), `unseen`, `flagged`, `answered`, `larger`, `smaller`, `gmail_raw` (Gmail only), `limit` (default 20), `offset`. On list, `folder` values `UNSEEN`, `FLAGGED`, and `ANSWERED` are read as that filter on `INBOX`. The response is the messages plus `total`. Listing does not set `\Seen`. |
-| `get` | One message: headers, `seen`, `flagged`, `answered`, `body`, `truncated`, and `list_unsubscribe` URLs. A long body is cut at about 48 KB. |
-| `raw` | Every header, including `Received` and `Authentication-Results`. With `save_dir`, writes `{uid}_*.eml` and returns the path. |
-| `thread` | Messages in the same conversation in the current folder and in Sent, matched by `Message-ID`, `References`, and `In-Reply-To`, sorted by date. |
-| `send` | `to`, `cc`, and `bcc` as a string or an array, plus `subject`, `body`, optional `html`, `attachments` (local paths, 25 MB combined), and `from` (the account address or an alias). A copy is appended to Sent. For Gmail, `save_sent` defaults to false. |
-| `draft` | Same fields as `send`, but the message is appended to Drafts and is not sent. |
-| `reply` | Reply to `uid`. `reply_all: true` adds the other recipients, except your own addresses. `quote: true` quotes the original text. The original message is marked `\Answered`. |
-| `forward` | Forward `uid` to `to`, including the original attachments. The subject is `Fwd: …`. |
-| `mark` | `flag`: `seen`, `unseen`, `flagged`, `unflagged`, `answered`, `unanswered`. `keyword` adds an IMAP keyword, `keyword_remove` clears one. `labels_add` and `labels_remove` apply to Gmail. |
-| `move` | `UID MOVE` into `to_folder`. |
-| `archive` | Move to Archive. On Gmail this removes the Inbox label. |
-| `spam` | Move to Junk. |
-| `delete` | Without `permanent`, move to the `\Trash` mailbox (otherwise `Trash`, `Deleted`, `Deleted Items`, or `[Gmail]/Trash`). `permanent: true` sets `\Deleted` and runs `UID EXPUNGE` for those messages. |
-| `unsubscribe` | When `List-Unsubscribe-Post: List-Unsubscribe=One-Click` and an https URL are present, POST `List-Unsubscribe=One-Click` and refuse a redirect to another host. Otherwise send the `mailto:` target. A plain https URL without one-click is not opened: the response is `unsubscribed: false` and the URL list. |
+| `search_messages` | IMAP SEARCH. Filters: `from`, `to`, `cc`, `subject`, `body`, `text`, `since`, `before` (`YYYY-MM-DD`), `unseen`, `flagged`, `answered`, `larger`, `smaller`, `gmail_raw` (Gmail only), `limit` (default 20), `offset`. `folder` values `UNSEEN`, `FLAGGED`, and `ANSWERED` are read as that filter on `INBOX`. The response is the messages plus `total`. Search does not set `\Seen`. |
+| `read_message` | One message: headers, `seen`, `flagged`, `answered`, `body`, `truncated`, and `list_unsubscribe` URLs. A long body is cut at about 48 KB. Reading does not change `\Seen`. |
+| `read_raw_message` | Every header, including `Received` and `Authentication-Results`. With `save_dir`, writes `{uid}_*.eml` and returns the path. |
+| `read_thread` | Messages in the same conversation in the current folder and in Sent, matched by `Message-ID`, `References`, and `In-Reply-To`, sorted by date. |
+| `send_message` | `to`, `cc`, and `bcc` as a string or an array, plus `subject`, `body`, optional `html`, `attachments` (local paths, 25 MB combined), and `from` (the account address or an alias). A copy is appended to Sent. For Gmail, `save_sent` defaults to false. |
+| `save_draft` | Same fields as `send_message`, but the message is appended to Drafts and is not sent. |
+| `reply_message` | Reply to `uid`. `reply_all: true` adds the other recipients, except your own addresses. `quote: true` quotes the original text. The original message is marked `\Answered`. |
+| `forward_message` | Forward `uid` to `to`, including the original attachments. The subject is `Fwd: …`. |
+| `mark_messages` | `flag`: `seen` (read), `unseen` (unread), `flagged`, `unflagged`, `answered`, `unanswered`. `keyword` adds an IMAP keyword, `keyword_remove` clears one. `labels_add` and `labels_remove` apply to Gmail. |
+| `move_messages` | `UID MOVE` into `to_folder`. |
+| `archive_messages` | Move to Archive. On Gmail this removes the Inbox label. |
+| `spam_messages` | Move to Junk. |
+| `delete_messages` | Without `permanent`, move to the `\Trash` mailbox (otherwise `Trash`, `Deleted`, `Deleted Items`, or `[Gmail]/Trash`). `permanent: true` sets `\Deleted` and runs `UID EXPUNGE` for those messages. |
+| `unsubscribe_message` | When `List-Unsubscribe-Post: List-Unsubscribe=One-Click` and an https URL are present, POST `List-Unsubscribe=One-Click` and refuse a redirect to another host. Otherwise send the `mailto:` target. A plain https URL without one-click is not opened: the response is `unsubscribed: false` and the URL list. |
 
-`folders` actions: `list` (name, delimiter, special-use role), `create`, `rename` (`name`, `new_name`), `delete` (special-use folders are refused), `status` (`messages`, `unseen`, `uid_next` for `folder`, or for every folder).
-
-`accounts`: `list` returns id, address, aliases, provider, and auth method, without passwords or tokens. `test` checks the IMAP and SMTP login.
-
-`config` still returns only the number of configured accounts.
-
-`attachments` with `action: list` returns the filename, MIME type, and size of each attachment (`account`, `folder`, `uid`). It does not return the bytes.
-
-`attachments` with `action: download` writes files into a directory and returns paths:
+Mark one message read:
 
 ```json
 {
-  "action": "download",
+  "account": "yandex-work",
+  "folder": "INBOX",
+  "uid": 42,
+  "flag": "seen"
+}
+```
+
+Call that object on `mark_messages`. Several messages use `uids` instead of `uid`. `flag: "unseen"` clears `\Seen`.
+
+`list_folders` returns name, delimiter, and special-use role. `create_folder` takes `name`. `rename_folder` takes `name` and `new_name`. `delete_folder` refuses special-use folders. `folder_status` returns `messages`, `unseen`, and `uid_next` for `folder`, or for every folder when `folder` is omitted.
+
+`list_accounts` returns id, address, aliases, provider, and auth method, without passwords or tokens. `test_account` checks the IMAP and SMTP login.
+
+`config` still returns only the number of configured accounts.
+
+`list_attachments` returns the filename, MIME type, and size of each attachment (`account`, `folder`, `uid`). It does not return the bytes.
+
+`download_attachments` writes files into a directory and returns paths:
+
+```json
+{
   "account": "yandex-work",
   "folder": "INBOX",
   "uid": 42,

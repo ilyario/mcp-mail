@@ -17,7 +17,7 @@ impl Tool for HelpTool {
 
     async fn call(&self, _params: Value) -> Result<Value> {
         Ok(json!({
-            "message": "mcp-mail tools: help, accounts, folders, messages, attachments, config. Call tools/list for schemas."
+            "message": "mcp-mail tools: help, config, list_accounts, test_account, list_folders, create_folder, rename_folder, delete_folder, folder_status, search_messages, read_message, read_raw_message, read_thread, mark_messages, move_messages, delete_messages, archive_messages, spam_messages, send_message, save_draft, reply_message, forward_message, unsubscribe_message, list_attachments, download_attachments. mark_messages with flag seen marks mail read. flag unseen marks it unread. read_message does not change \\Seen. Call tools/list for schemas."
         }))
     }
 

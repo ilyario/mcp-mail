@@ -70,7 +70,9 @@ impl Tool for FoldersTool {
             }
             "status" => {
                 client
-                    .folder_status(param_string(&params, "folder").or_else(|| param_string(&params, "name")))
+                    .folder_status(
+                        param_string(&params, "folder").or_else(|| param_string(&params, "name")),
+                    )
                     .await
             }
             other => Err(anyhow!("Unsupported folders action: {other}")),

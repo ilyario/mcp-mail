@@ -162,10 +162,26 @@ fn search_filter(params: &Value, limit: usize, offset: usize) -> Result<MessageF
     }
     Ok(MessageFilter {
         folder,
-        from: if searching { param_string(params, "from") } else { None },
-        to: if searching { param_string(params, "to") } else { None },
-        cc: if searching { param_string(params, "cc") } else { None },
-        subject: if searching { param_string(params, "subject") } else { None },
+        from: if searching {
+            param_string(params, "from")
+        } else {
+            None
+        },
+        to: if searching {
+            param_string(params, "to")
+        } else {
+            None
+        },
+        cc: if searching {
+            param_string(params, "cc")
+        } else {
+            None
+        },
+        subject: if searching {
+            param_string(params, "subject")
+        } else {
+            None
+        },
         body: if searching {
             param_string(params, "body")
         } else {
@@ -225,12 +241,9 @@ async fn get_message(account_id: &str, account: &Account, params: &Value) -> Res
         .await?
         .get_message(&folder_of(params), uid)
         .await?;
-    Ok(fetched.view.to_json(
-        fetched.uid,
-        fetched.seen,
-        fetched.flagged,
-        fetched.answered,
-    ))
+    Ok(fetched
+        .view
+        .to_json(fetched.uid, fetched.seen, fetched.flagged, fetched.answered))
 }
 
 async fn raw_message(account_id: &str, account: &Account, params: &Value) -> Result<Value> {
@@ -311,8 +324,8 @@ async fn mark_message(account_id: &str, account: &Account, params: &Value) -> Re
 
 async fn move_message(account_id: &str, account: &Account, params: &Value) -> Result<Value> {
     let uids = uid_set(&require_uids(params)?)?;
-    let to_folder =
-        param_string(params, "to_folder").ok_or_else(|| anyhow!("Missing 'to_folder' parameter"))?;
+    let to_folder = param_string(params, "to_folder")
+        .ok_or_else(|| anyhow!("Missing 'to_folder' parameter"))?;
     ImapClient::open(account_id, account.clone())
         .await?
         .move_messages(&folder_of(params), &uids, &to_folder)
@@ -424,7 +437,10 @@ async fn forward_message(account_id: &str, account: &Account, params: &Value) ->
             bytes: part.bytes,
         })
         .collect::<Vec<_>>();
-    let note = params.get("body").and_then(|value| value.as_str()).unwrap_or("");
+    let note = params
+        .get("body")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
     let text = format!(
         "{note}\n\n---------- Forwarded message ----------\nFrom: {}\nDate: {}\nSubject: {}\nTo: {}\n\n{}",
         fetched.view.headers.from,
@@ -436,7 +452,15 @@ async fn forward_message(account_id: &str, account: &Account, params: &Value) ->
     let subject = param_string(params, "subject")
         .unwrap_or_else(|| compose::forward_subject(&fetched.view.headers.subject));
     let to = param_strings(params, "to")?;
-    let outgoing = outgoing_from(account, params, to, param_strings(params, "cc")?, subject, text, &attachments)?;
+    let outgoing = outgoing_from(
+        account,
+        params,
+        to,
+        param_strings(params, "cc")?,
+        subject,
+        text,
+        &attachments,
+    )?;
     let built = compose::build_outgoing(&outgoing)?;
     let bytes = built.formatted();
     SmtpClient::open(account_id, account.clone())
@@ -672,7 +696,17 @@ mod tests {
     #[tokio::test]
     async fn get_and_delete_require_uid_without_echoing_the_password() {
         let tool = tool_with(account());
-        for action in ["get", "delete", "mark", "move", "reply", "unsubscribe", "forward", "raw", "thread"] {
+        for action in [
+            "get",
+            "delete",
+            "mark",
+            "move",
+            "reply",
+            "unsubscribe",
+            "forward",
+            "raw",
+            "thread",
+        ] {
             let err = tool
                 .call(json!({
                     "action": action,

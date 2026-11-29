@@ -73,8 +73,8 @@ pub fn reply_targets(headers: &HeaderFields, own: &[String], all: bool) -> Resul
     } else {
         &headers.reply_to
     };
-    let primary = message_text::first_address(source)
-        .ok_or_else(|| anyhow!("Missing reply recipient"))?;
+    let primary =
+        message_text::first_address(source).ok_or_else(|| anyhow!("Missing reply recipient"))?;
     if !all {
         return Ok(ReplyTargets {
             to: vec![primary],
@@ -132,17 +132,13 @@ pub fn load_attachment_files(paths: &[String]) -> Result<Vec<OutgoingAttachment>
     let mut total = 0u64;
     for path in paths {
         let file = Path::new(path);
-        let meta = fs::metadata(file)
-            .with_context(|| format!("Attachment not found: {path}"))?;
+        let meta = fs::metadata(file).with_context(|| format!("Attachment not found: {path}"))?;
         if !meta.is_file() {
             return Err(anyhow!("Attachment is not a file: {path}"));
         }
         total = total.saturating_add(meta.len());
         if total > MAX_ATTACHMENT_BYTES {
-            return Err(anyhow!(
-                "Attachments exceed {} bytes",
-                MAX_ATTACHMENT_BYTES
-            ));
+            return Err(anyhow!("Attachments exceed {} bytes", MAX_ATTACHMENT_BYTES));
         }
         let filename = file
             .file_name()
@@ -178,12 +174,7 @@ pub fn build_outgoing(message: &Outgoing) -> Result<Message> {
         domain
     );
     let mut builder = Message::builder()
-        .from(
-            message
-                .from
-                .parse()
-                .context("Invalid From address")?,
-        )
+        .from(message.from.parse().context("Invalid From address")?)
         .message_id(Some(message_id))
         .subject(message.subject.clone());
     for address in &message.to {
@@ -338,8 +329,12 @@ mod tests {
             .iter()
             .map(|address| address.to_string())
             .collect();
-        assert!(recipients.iter().any(|address| address == "hidden@example.com"));
-        assert!(recipients.iter().any(|address| address == "two@example.com"));
+        assert!(recipients
+            .iter()
+            .any(|address| address == "hidden@example.com"));
+        assert!(recipients
+            .iter()
+            .any(|address| address == "two@example.com"));
         assert!(!raw.contains("app-secret"));
     }
 
@@ -350,7 +345,10 @@ mod tests {
         assert_eq!(targets.to, vec!["ann@example.com"]);
         assert_eq!(
             targets.cc,
-            vec!["bob@example.com".to_string(), "cara@example.com".to_string()]
+            vec![
+                "bob@example.com".to_string(),
+                "cara@example.com".to_string()
+            ]
         );
         let only = reply_targets(&headers(), &own_addresses(&account), false).unwrap();
         assert!(only.cc.is_empty());

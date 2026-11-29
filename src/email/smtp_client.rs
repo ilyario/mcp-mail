@@ -53,10 +53,12 @@ impl SmtpClient {
 
     pub async fn check_login(&self) -> Result<()> {
         let mailer = build_mailer(&self.account, &self.secret)?;
-        mailer
-            .test_connection()
-            .await
-            .map_err(|err| anyhow!("Failed to connect to SMTP: {}", redact(&self.account, &self.secret, err)))?;
+        mailer.test_connection().await.map_err(|err| {
+            anyhow!(
+                "Failed to connect to SMTP: {}",
+                redact(&self.account, &self.secret, err)
+            )
+        })?;
         Ok(())
     }
 

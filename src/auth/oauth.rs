@@ -83,7 +83,8 @@ pub fn pkce_challenge(verifier: &str) -> String {
 
 pub fn random_pkce() -> Result<(String, String)> {
     let mut bytes = [0u8; 32];
-    getrandom::getrandom(&mut bytes).map_err(|err| anyhow!("Failed to generate PKCE verifier: {err}"))?;
+    getrandom::getrandom(&mut bytes)
+        .map_err(|err| anyhow!("Failed to generate PKCE verifier: {err}"))?;
     let verifier = URL_SAFE_NO_PAD.encode(bytes);
     let challenge = pkce_challenge(&verifier);
     Ok((verifier, challenge))
@@ -91,7 +92,8 @@ pub fn random_pkce() -> Result<(String, String)> {
 
 pub fn random_state() -> Result<String> {
     let mut bytes = [0u8; 16];
-    getrandom::getrandom(&mut bytes).map_err(|err| anyhow!("Failed to generate OAuth state: {err}"))?;
+    getrandom::getrandom(&mut bytes)
+        .map_err(|err| anyhow!("Failed to generate OAuth state: {err}"))?;
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
@@ -155,7 +157,9 @@ pub fn parse_token_response(body: &str, now: i64) -> Result<(String, Option<Stri
 }
 
 pub fn default_token_path(account_id: &str) -> PathBuf {
-    config_dir().join("tokens").join(format!("{}.json", safe_id(account_id)))
+    config_dir()
+        .join("tokens")
+        .join(format!("{}.json", safe_id(account_id)))
 }
 
 fn config_dir() -> PathBuf {
@@ -246,7 +250,11 @@ impl TokenProvider {
         Self::with_endpoint(account_id, account, &OAuthEndpoints::google().token)
     }
 
-    pub fn with_endpoint(account_id: &str, account: &Account, token_endpoint: &str) -> Result<Self> {
+    pub fn with_endpoint(
+        account_id: &str,
+        account: &Account,
+        token_endpoint: &str,
+    ) -> Result<Self> {
         if account.auth != AuthMethod::Oauth2 {
             return Err(anyhow!("Account is not configured for oauth2"));
         }
@@ -348,12 +356,19 @@ impl TokenProvider {
             .body(body)
             .send()
             .await
-            .map_err(|err| anyhow!("OAuth token request failed: {}", self.redact(&err.to_string())))?;
+            .map_err(|err| {
+                anyhow!(
+                    "OAuth token request failed: {}",
+                    self.redact(&err.to_string())
+                )
+            })?;
         let status = response.status();
-        let text = response
-            .text()
-            .await
-            .map_err(|err| anyhow!("OAuth token request failed: {}", self.redact(&err.to_string())))?;
+        let text = response.text().await.map_err(|err| {
+            anyhow!(
+                "OAuth token request failed: {}",
+                self.redact(&err.to_string())
+            )
+        })?;
         if !status.is_success() {
             return Err(anyhow!(
                 "OAuth token request failed: HTTP {} {}",
@@ -361,7 +376,8 @@ impl TokenProvider {
                 self.redact(&text)
             ));
         }
-        parse_token_response(&text, unix_now()).map_err(|err| anyhow!("{}", self.redact(&err.to_string())))
+        parse_token_response(&text, unix_now())
+            .map_err(|err| anyhow!("{}", self.redact(&err.to_string())))
     }
 
     fn cached(&self, now: i64) -> Option<String> {
@@ -431,7 +447,10 @@ pub async fn listen_for_code(listener: TcpListener, expected_state: &str) -> Res
             break;
         }
         read += n;
-        if buffer[..read].windows(4).any(|window| window == b"\r\n\r\n") {
+        if buffer[..read]
+            .windows(4)
+            .any(|window| window == b"\r\n\r\n")
+        {
             break;
         }
     }
@@ -447,7 +466,12 @@ pub async fn listen_for_code(listener: TcpListener, expected_state: &str) -> Res
             code
         }
         Err(err) => {
-            let _ = write_html(&mut stream, "400 Bad Request", "mcp-mail could not sign in.").await;
+            let _ = write_html(
+                &mut stream,
+                "400 Bad Request",
+                "mcp-mail could not sign in.",
+            )
+            .await;
             return Err(err);
         }
     };
@@ -508,7 +532,13 @@ pub async fn run_login(config: &AccountsConfig, account_id: &str) -> Result<()> 
     let redirect = format!("http://127.0.0.1:{port}/");
     let (verifier, challenge) = random_pkce()?;
     let state = random_state()?;
-    let url = authorization_url(&endpoints, &provider.client_id, &redirect, &challenge, &state);
+    let url = authorization_url(
+        &endpoints,
+        &provider.client_id,
+        &redirect,
+        &challenge,
+        &state,
+    );
     eprintln!("{url}");
     open_browser(&url);
     let code = listen_for_code(listener, &state).await?;
@@ -626,9 +656,11 @@ mod tests {
     fn token_response_and_freshness_ignore_secrets_in_errors() {
         assert!(access_is_fresh(200, 100));
         assert!(!access_is_fresh(150, 100));
-        let (access, refresh, expires) =
-            parse_token_response(r#"{"access_token":"access-1","refresh_token":"refresh-1","expires_in":10}"#, 1_000)
-                .unwrap();
+        let (access, refresh, expires) = parse_token_response(
+            r#"{"access_token":"access-1","refresh_token":"refresh-1","expires_in":10}"#,
+            1_000,
+        )
+        .unwrap();
         assert_eq!(access, "access-1");
         assert_eq!(refresh.as_deref(), Some("refresh-1"));
         assert_eq!(expires, 1_010);
@@ -724,8 +756,7 @@ mod tests {
         .unwrap();
         let refreshed = provider.access_token().await.unwrap();
         assert_eq!(refreshed, "access-2");
-        let saved: StoredToken =
-            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let saved: StoredToken = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(saved.access_token, "access-2");
         assert!(!saved.refresh_token.is_empty());
         let _ = fs::remove_file(&path);
@@ -744,7 +775,8 @@ mod tests {
             let request = String::from_utf8_lossy(&buffer[..n]);
             let body = if request.contains("grant_type=refresh_token") {
                 r#"{"access_token":"access-2","expires_in":3600}"#
-            } else if request.contains("client-secret-value") && request.contains("grant_type=authorization_code")
+            } else if request.contains("client-secret-value")
+                && request.contains("grant_type=authorization_code")
             {
                 r#"{"access_token":"access-1","refresh_token":"refresh-1","expires_in":3600}"#
             } else {

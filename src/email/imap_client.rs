@@ -193,7 +193,12 @@ impl ImapClient {
             .await
     }
 
-    pub async fn delete_messages(&self, folder: &str, uids: &str, permanent: bool) -> Result<Value> {
+    pub async fn delete_messages(
+        &self,
+        folder: &str,
+        uids: &str,
+        permanent: bool,
+    ) -> Result<Value> {
         let folder = folder.to_string();
         let uids = uids.to_string();
         self.blocking(move |client| delete_message_sync(client, &folder, &uids, permanent))
@@ -455,7 +460,12 @@ pub fn build_imap_search(filter: &MessageFilter, allow_gmail_raw: bool) -> Resul
     push_text(&mut criteria, &mut texts, "FROM", filter.from.as_deref());
     push_text(&mut criteria, &mut texts, "TO", filter.to.as_deref());
     push_text(&mut criteria, &mut texts, "CC", filter.cc.as_deref());
-    push_text(&mut criteria, &mut texts, "SUBJECT", filter.subject.as_deref());
+    push_text(
+        &mut criteria,
+        &mut texts,
+        "SUBJECT",
+        filter.subject.as_deref(),
+    );
     push_text(&mut criteria, &mut texts, "BODY", filter.body.as_deref());
     push_text(&mut criteria, &mut texts, "TEXT", filter.text.as_deref());
     if let Some(since) = filter.since.as_deref() {
@@ -470,7 +480,11 @@ pub fn build_imap_search(filter: &MessageFilter, allow_gmail_raw: bool) -> Resul
     if let Some(smaller) = filter.smaller {
         criteria.push(format!("SMALLER {smaller}"));
     }
-    if let Some(raw) = filter.gmail_raw.as_deref().map(str::trim).filter(|value| !value.is_empty())
+    if let Some(raw) = filter
+        .gmail_raw
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
     {
         if !allow_gmail_raw {
             return Err(anyhow!("gmail_raw is only supported for Gmail"));
@@ -569,9 +583,11 @@ fn connect(client: &ImapClient) -> Result<imap::Session<imap::Connection>> {
                 user: &account.email,
                 token,
             };
-            connection.authenticate("XOAUTH2", &auth).map_err(|(err, _client)| {
-                anyhow!("Failed to authenticate: {}", redact(client, err))
-            })
+            connection
+                .authenticate("XOAUTH2", &auth)
+                .map_err(|(err, _client)| {
+                    anyhow!("Failed to authenticate: {}", redact(client, err))
+                })
         }
     }
 }
@@ -588,7 +604,10 @@ fn with_session<T>(
     outcome
 }
 
-fn list_mailboxes(client: &ImapClient, session: &mut imap::Session<imap::Connection>) -> Result<Vec<ListedMailbox>> {
+fn list_mailboxes(
+    client: &ImapClient,
+    session: &mut imap::Session<imap::Connection>,
+) -> Result<Vec<ListedMailbox>> {
     let folders = session
         .list(None, Some("*"))
         .map_err(|err| anyhow!("Failed to list folders: {}", redact(client, err)))?;
@@ -648,7 +667,10 @@ fn fetch_summaries(
             by_uid.insert(uid, summary_json(client, uid, fetch)?);
         }
         if by_uid.len() == uids.len() {
-            return Ok(uids.iter().filter_map(|uid| by_uid.get(uid).cloned()).collect());
+            return Ok(uids
+                .iter()
+                .filter_map(|uid| by_uid.get(uid).cloned())
+                .collect());
         }
     }
     let mut messages = Vec::new();
@@ -734,12 +756,7 @@ fn get_message_sync(client: &ImapClient, folder: &str, uid: u32) -> Result<Fetch
         select_folder(client, session, folder)?;
         let fetches = session
             .uid_fetch(uid.to_string(), "(FLAGS BODY.PEEK[])")
-            .map_err(|err| {
-                anyhow!(
-                    "Failed to fetch message UID {uid}: {}",
-                    redact(client, err)
-                )
-            })?;
+            .map_err(|err| anyhow!("Failed to fetch message UID {uid}: {}", redact(client, err)))?;
         let mut raw = None;
         let mut seen = false;
         let mut flagged = false;
@@ -765,7 +782,12 @@ fn get_message_sync(client: &ImapClient, folder: &str, uid: u32) -> Result<Fetch
     })
 }
 
-fn set_flag_sync(client: &ImapClient, folder: &str, uids: &str, change: FlagChange) -> Result<Value> {
+fn set_flag_sync(
+    client: &ImapClient,
+    folder: &str,
+    uids: &str,
+    change: FlagChange,
+) -> Result<Value> {
     let query = store_query(&change)?;
     let label = flag_label(&change);
     with_session(client, |session| {
@@ -818,7 +840,10 @@ pub fn gmail_label_query(add: bool, labels: &[String]) -> Result<String> {
     }
     let mut parts = Vec::new();
     for label in labels {
-        if label.chars().any(|ch| ch.is_control() || matches!(ch, '(' | ')')) {
+        if label
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '(' | ')'))
+        {
             return Err(anyhow!("Invalid Gmail label"));
         }
         parts.push(quote_imap(label));
@@ -827,7 +852,12 @@ pub fn gmail_label_query(add: bool, labels: &[String]) -> Result<String> {
     Ok(format!("{sign}X-GM-LABELS ({})", parts.join(" ")))
 }
 
-fn move_message_sync(client: &ImapClient, folder: &str, uids: &str, to_folder: &str) -> Result<Value> {
+fn move_message_sync(
+    client: &ImapClient,
+    folder: &str,
+    uids: &str,
+    to_folder: &str,
+) -> Result<Value> {
     let to_folder = to_folder.trim();
     if to_folder.is_empty() {
         return Err(anyhow!("Missing 'to_folder' parameter"));
@@ -1022,7 +1052,8 @@ fn delete_folder_sync(client: &ImapClient, name: &str) -> Result<Value> {
         let listed = list_mailboxes(client, session)?;
         if listed.iter().any(|folder| {
             folder.name.eq_ignore_ascii_case(&name) && folder.role.is_some()
-                || choose_special_folder(MailboxRole::Trash, &listed).as_deref() == Some(folder.name.as_str())
+                || choose_special_folder(MailboxRole::Trash, &listed).as_deref()
+                    == Some(folder.name.as_str())
                     && folder.name.eq_ignore_ascii_case(&name)
                 || is_known_special(&folder.name) && folder.name.eq_ignore_ascii_case(&name)
         }) {
@@ -1103,12 +1134,7 @@ fn fetch_message(client: &ImapClient, folder: &str, uid: u32) -> Result<Vec<u8>>
         select_folder(client, session, folder)?;
         let fetches = session
             .uid_fetch(uid.to_string(), "(BODY.PEEK[])")
-            .map_err(|err| {
-                anyhow!(
-                    "Failed to fetch message UID {uid}: {}",
-                    redact(client, err)
-                )
-            })?;
+            .map_err(|err| anyhow!("Failed to fetch message UID {uid}: {}", redact(client, err)))?;
         for fetch in fetches.iter() {
             if let Some(body) = fetch.body() {
                 return Ok(body.to_vec());

@@ -1,12 +1,12 @@
+mod expose;
+
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt};
 
 use crate::config::AccountsConfig;
-use crate::tools::{
-    AccountsTool, AttachmentsTool, ConfigTool, FoldersTool, HelpTool, MessagesTool, ToolRegistry,
-};
+use crate::tools::{ConfigTool, HelpTool, ToolRegistry};
 
 pub struct McpServer {
     registry: ToolRegistry,
@@ -17,11 +17,8 @@ impl McpServer {
     pub fn new(config: Arc<AccountsConfig>) -> Self {
         let mut registry = ToolRegistry::new();
         registry.register(Box::new(HelpTool));
-        registry.register(Box::new(FoldersTool::new(config.clone())));
-        registry.register(Box::new(MessagesTool::new(config.clone())));
-        registry.register(Box::new(AttachmentsTool::new(config.clone())));
         registry.register(Box::new(ConfigTool::new(config.clone())));
-        registry.register(Box::new(AccountsTool::new(config.clone())));
+        expose::register(&mut registry, config.clone());
 
         Self {
             registry,
@@ -203,9 +200,56 @@ mod tests {
             .handle_line(r#"{"jsonrpc":"2.0","id":"abc","method":"tools/list"}"#)
             .await
             .unwrap();
-        assert!(listed.contains("\"messages\""));
-        assert!(listed.contains("\"attachments\""));
-        assert!(!listed.contains("password"));
+        let listed_value: Value = serde_json::from_str(&listed).unwrap();
+        let tools = listed_value["result"]["tools"].as_array().unwrap();
+        let names: Vec<&str> = tools
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"mark_messages"));
+        assert!(names.contains(&"read_message"));
+        assert!(names.contains(&"download_attachments"));
+        assert!(names.contains(&"list_accounts"));
+        assert!(names.contains(&"list_folders"));
+        for hidden in ["messages", "folders", "attachments", "accounts"] {
+            assert!(!names.contains(&hidden), "{hidden} is still listed");
+        }
+        assert!(tools.iter().all(|tool| {
+            tool["inputSchema"]["properties"]
+                .as_object()
+                .is_none_or(|properties| !properties.contains_key("password"))
+        }));
+
+        let mark = tools
+            .iter()
+            .find(|tool| tool["name"] == "mark_messages")
+            .unwrap();
+        let mark_description = mark["description"].as_str().unwrap();
+        assert!(mark_description.contains("read"), "{mark_description}");
+        let flag = &mark["inputSchema"]["properties"]["flag"];
+        let flag_values: Vec<&str> = flag["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        assert!(flag_values.contains(&"seen"));
+        assert!(flag_values.contains(&"unseen"));
+        assert!(!flag["description"].as_str().unwrap().is_empty());
+        assert!(mark["inputSchema"]["properties"].get("action").is_none());
+
+        let read_message = tools
+            .iter()
+            .find(|tool| tool["name"] == "read_message")
+            .unwrap();
+        let read_description = read_message["description"].as_str().unwrap();
+        assert!(read_description.contains("\\Seen"), "{read_description}");
+        assert!(
+            read_description
+                .to_ascii_lowercase()
+                .contains("does not change"),
+            "{read_description}"
+        );
 
         let called = server
             .handle_line(
@@ -217,7 +261,9 @@ mod tests {
         let text = value["result"]["content"][0]["text"].as_str().unwrap();
         assert_eq!(value["result"]["content"][0]["type"], "text");
         let inner: Value = serde_json::from_str(text).unwrap();
-        assert!(inner["message"].as_str().unwrap().contains("mcp-mail"));
+        let help = inner["message"].as_str().unwrap();
+        assert!(help.contains("mcp-mail"));
+        assert!(help.contains("mark_messages"));
         assert!(value.get("error").is_none());
         assert!(!called.contains("base64"));
     }
