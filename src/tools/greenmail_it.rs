@@ -376,10 +376,12 @@ async fn greenmail_covers_send_search_folders_and_accounts() {
         .await
         .unwrap();
     assert_eq!(page["messages"].as_array().unwrap().len(), 1);
-    assert!(page["messages"][0]["snippet"]
-        .as_str()
-        .unwrap()
-        .contains("greenmail"));
+    let snippet = page["messages"][0]["snippet"].as_str().unwrap();
+    assert!(
+        snippet.contains("greenmail"),
+        "snippet={snippet:?} message={}",
+        page["messages"][0]
+    );
     assert!(page["total"].as_u64().unwrap() >= 1);
     let copied = messages
         .call(json!({

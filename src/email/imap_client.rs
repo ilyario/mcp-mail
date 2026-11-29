@@ -648,8 +648,7 @@ fn list_messages_sync(client: &ImapClient, filter: &MessageFilter) -> Result<Mes
         sorted.sort_unstable();
         let total = sorted.len();
         let page = slice_page(&sorted, filter.limit, filter.offset);
-        let mut messages = fetch_summaries(client, session, page)?;
-        attach_snippets(session, &mut messages);
+        let messages = fetch_summaries(client, session, page)?;
         Ok(MessagePage { messages, total })
     })
 }
@@ -667,7 +666,7 @@ fn fetch_summaries(
         .map(|uid| uid.to_string())
         .collect::<Vec<_>>()
         .join(",");
-    if let Ok(fetches) = session.uid_fetch(set, "(UID FLAGS BODY.PEEK[HEADER])") {
+    if let Ok(fetches) = session.uid_fetch(set, "(UID FLAGS BODY.PEEK[HEADER] BODY.PEEK[1])") {
         let mut by_uid = HashMap::new();
         for fetch in fetches.iter() {
             let Some(uid) = fetch.uid else {
@@ -685,7 +684,7 @@ fn fetch_summaries(
     let mut messages = Vec::new();
     for uid in uids {
         let fetches = session
-            .uid_fetch(uid.to_string(), "(FLAGS BODY.PEEK[HEADER])")
+            .uid_fetch(uid.to_string(), "(FLAGS BODY.PEEK[HEADER] BODY.PEEK[1])")
             .map_err(|err| anyhow!("Failed to fetch messages: {}", redact(client, err)))?;
         let mut summary = None;
         for fetch in fetches.iter() {
@@ -706,6 +705,11 @@ fn summary_json(client: &ImapClient, uid: u32, fetch: &imap::types::Fetch<'_>) -
         .transpose()
         .map_err(|err| anyhow!("{}", redact(client, err)))?
         .unwrap_or_else(empty_fields);
+    let snippet = fetch
+        .section(&imap_proto::types::SectionPath::Part(vec![1], None))
+        .or_else(|| fetch.text())
+        .map(|text| message_text::snippet_from_bytes(snippet_prefix(text)))
+        .unwrap_or_default();
     Ok(json!({
         "uid": uid,
         "from": fields.from,
@@ -715,48 +719,8 @@ fn summary_json(client: &ImapClient, uid: u32, fetch: &imap::types::Fetch<'_>) -
         "seen": seen,
         "flagged": flagged,
         "answered": answered,
-        "snippet": "",
+        "snippet": snippet,
     }))
-}
-
-fn attach_snippets(session: &mut imap::Session<imap::Connection>, messages: &mut [Value]) {
-    if messages.is_empty() {
-        return;
-    }
-    let set = messages
-        .iter()
-        .filter_map(|message| message["uid"].as_u64())
-        .map(|uid| uid.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-    if set.is_empty() {
-        return;
-    }
-    for query in ["(UID BODY.PEEK[TEXT]<0.1024>)", "(UID BODY.PEEK[TEXT])"] {
-        let Ok(fetches) = session.uid_fetch(&set, query) else {
-            continue;
-        };
-        let mut found = false;
-        for fetch in fetches.iter() {
-            let Some(uid) = fetch.uid else {
-                continue;
-            };
-            let Some(text) = fetch.text() else {
-                continue;
-            };
-            found = true;
-            let snippet = message_text::snippet_from_bytes(snippet_prefix(text));
-            if let Some(message) = messages
-                .iter_mut()
-                .find(|message| message["uid"].as_u64() == Some(u64::from(uid)))
-            {
-                message["snippet"] = json!(snippet);
-            }
-        }
-        if found {
-            return;
-        }
-    }
 }
 
 fn snippet_prefix(text: &[u8]) -> &[u8] {
@@ -1139,7 +1103,6 @@ fn search_folder(client: &ImapClient, folder: &str, query: &str) -> Result<Vec<V
         let mut sorted: Vec<u32> = uids.into_iter().collect();
         sorted.sort_unstable();
         let mut messages = fetch_summaries(client, session, &sorted)?;
-        attach_snippets(session, &mut messages);
         for message in &mut messages {
             message["folder"] = json!(folder);
         }
