@@ -80,7 +80,7 @@ impl Tool for MessagesTool {
         let fields = [
             json!({"action": {"type": "string", "enum": ["list", "get", "raw", "thread", "send", "draft", "reply", "forward", "mark", "move", "delete", "archive", "spam", "unsubscribe"], "default": "list"}}),
             json!({"account": {"type": "string", "description": "Account id or email address."}}),
-            json!({"folder": {"type": "string", "default": "INBOX"}}),
+            json!({"folder": {"type": "string", "default": "INBOX", "description": "Mailbox name, for example INBOX or Sent. Unread mail is unseen: true, not a folder named UNSEEN."}}),
             json!({"to_folder": {"type": "string"}}),
             json!({"uid": {"type": "integer"}}),
             json!({"uids": {"type": "array", "items": {"type": "integer"}, "description": "Several UIDs for mark, move, delete, archive, and spam."}}),
@@ -104,9 +104,9 @@ impl Tool for MessagesTool {
             json!({"text": {"type": "string", "description": "IMAP TEXT search."}}),
             json!({"since": {"type": "string"}}),
             json!({"before": {"type": "string"}}),
-            json!({"unseen": {"type": "boolean", "default": false}}),
-            json!({"flagged": {"type": "boolean", "default": false}}),
-            json!({"answered": {"type": "boolean", "default": false}}),
+            json!({"unseen": {"type": "boolean", "default": false, "description": "When listing, only messages without \\Seen."}}),
+            json!({"flagged": {"type": "boolean", "default": false, "description": "When listing, only \\Flagged messages."}}),
+            json!({"answered": {"type": "boolean", "default": false, "description": "When listing, only \\Answered messages."}}),
             json!({"larger": {"type": "integer"}}),
             json!({"smaller": {"type": "integer"}}),
             json!({"gmail_raw": {"type": "string", "description": "Gmail X-GM-RAW query."}}),
@@ -142,8 +142,26 @@ async fn list_messages(account_id: &str, account: &Account, params: &Value) -> R
 fn search_filter(params: &Value, limit: usize, offset: usize) -> Result<MessageFilter> {
     let action = params.get("action").and_then(|value| value.as_str());
     let searching = action.is_none() || action == Some("list");
+    let unseen_param = param_bool_opt(params, "unseen")?;
+    let flagged_param = param_bool_opt(params, "flagged")?;
+    let answered_param = param_bool_opt(params, "answered")?;
+    let mut unseen = unseen_param.unwrap_or(false);
+    let mut flagged = flagged_param.unwrap_or(false);
+    let mut answered = answered_param.unwrap_or(false);
+    let mut folder = folder_of(params);
+    if searching {
+        apply_search_key_folder(
+            &mut folder,
+            &mut unseen,
+            &mut flagged,
+            &mut answered,
+            unseen_param,
+            flagged_param,
+            answered_param,
+        );
+    }
     Ok(MessageFilter {
-        folder: folder_of(params),
+        folder,
         from: if searching { param_string(params, "from") } else { None },
         to: if searching { param_string(params, "to") } else { None },
         cc: if searching { param_string(params, "cc") } else { None },
@@ -156,15 +174,49 @@ fn search_filter(params: &Value, limit: usize, offset: usize) -> Result<MessageF
         text: param_string(params, "text"),
         since: param_string(params, "since"),
         before: param_string(params, "before"),
-        unseen: param_bool(params, "unseen")?,
-        flagged: param_bool(params, "flagged")?,
-        answered: param_bool(params, "answered")?,
+        unseen,
+        flagged,
+        answered,
         larger: param_u64_opt(params, "larger")?,
         smaller: param_u64_opt(params, "smaller")?,
         gmail_raw: param_string(params, "gmail_raw"),
         limit,
         offset,
     })
+}
+
+/// `UNSEEN`, `FLAGGED`, and `ANSWERED` are IMAP search keys. On list they select
+/// that flag in `INBOX` instead of a mailbox. An explicit boolean is kept.
+fn apply_search_key_folder(
+    folder: &mut String,
+    unseen: &mut bool,
+    flagged: &mut bool,
+    answered: &mut bool,
+    unseen_param: Option<bool>,
+    flagged_param: Option<bool>,
+    answered_param: Option<bool>,
+) {
+    match folder.to_ascii_uppercase().as_str() {
+        "UNSEEN" => {
+            *folder = "INBOX".to_string();
+            if unseen_param.is_none() {
+                *unseen = true;
+            }
+        }
+        "FLAGGED" => {
+            *folder = "INBOX".to_string();
+            if flagged_param.is_none() {
+                *flagged = true;
+            }
+        }
+        "ANSWERED" => {
+            *folder = "INBOX".to_string();
+            if answered_param.is_none() {
+                *answered = true;
+            }
+        }
+        _ => {}
+    }
 }
 
 async fn get_message(account_id: &str, account: &Account, params: &Value) -> Result<Value> {
@@ -632,5 +684,37 @@ mod tests {
             assert!(err.contains("uid"), "{action}: {err}");
             assert!(!err.contains("super-secret"), "{action}: {err}");
         }
+    }
+
+    #[test]
+    fn list_treats_search_keys_in_folder_as_inbox_filters() {
+        let unseen = search_filter(&json!({"action": "list", "folder": "UNSEEN"}), 10, 0).unwrap();
+        assert_eq!(unseen.folder, "INBOX");
+        assert!(unseen.unseen);
+        assert!(!unseen.flagged);
+        assert!(!unseen.answered);
+        assert_eq!(unseen.limit, 10);
+
+        let explicit = search_filter(&json!({"folder": "unseen", "unseen": false}), 20, 0).unwrap();
+        assert_eq!(explicit.folder, "INBOX");
+        assert!(!explicit.unseen);
+
+        let sent = search_filter(&json!({"action": "list", "folder": "Sent"}), 20, 0).unwrap();
+        assert_eq!(sent.folder, "Sent");
+        assert!(!sent.unseen);
+
+        let flagged = search_filter(&json!({"folder": "FLAGGED"}), 20, 0).unwrap();
+        assert_eq!(flagged.folder, "INBOX");
+        assert!(flagged.flagged);
+        assert!(!flagged.unseen);
+
+        let answered =
+            search_filter(&json!({"folder": "Answered", "answered": false}), 20, 0).unwrap();
+        assert_eq!(answered.folder, "INBOX");
+        assert!(!answered.answered);
+
+        let other = search_filter(&json!({"action": "get", "folder": "UNSEEN"}), 20, 0).unwrap();
+        assert_eq!(other.folder, "UNSEEN");
+        assert!(!other.unseen);
     }
 }

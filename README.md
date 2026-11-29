@@ -148,7 +148,7 @@ The command prints the sign-in URL on stderr, opens a browser, and receives the 
 
 | action | What it does |
 | --- | --- |
-| `list` | IMAP SEARCH. Filters: `from`, `to`, `cc`, `subject`, `body`, `text`, `since`, `before` (`YYYY-MM-DD`), `unseen`, `flagged`, `answered`, `larger`, `smaller`, `gmail_raw` (Gmail only), `limit` (default 20), `offset`. The response is the messages plus `total`. Listing does not set `\Seen`. |
+| `list` | IMAP SEARCH. Filters: `from`, `to`, `cc`, `subject`, `body`, `text`, `since`, `before` (`YYYY-MM-DD`), `unseen`, `flagged`, `answered`, `larger`, `smaller`, `gmail_raw` (Gmail only), `limit` (default 20), `offset`. On list, `folder` values `UNSEEN`, `FLAGGED`, and `ANSWERED` are read as that filter on `INBOX`. The response is the messages plus `total`. Listing does not set `\Seen`. |
 | `get` | One message: headers, `seen`, `flagged`, `answered`, `body`, `truncated`, and `list_unsubscribe` URLs. A long body is cut at about 48 KB. |
 | `raw` | Every header, including `Received` and `Authentication-Results`. With `save_dir`, writes `{uid}_*.eml` and returns the path. |
 | `thread` | Messages in the same conversation in the current folder and in Sent, matched by `Message-ID`, `References`, and `In-Reply-To`, sorted by date. |
