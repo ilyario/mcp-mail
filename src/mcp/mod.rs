@@ -207,6 +207,9 @@ mod tests {
             .map(|tool| tool["name"].as_str().unwrap())
             .collect();
         assert!(names.contains(&"mark_messages"));
+        assert!(names.contains(&"copy_messages"));
+        assert!(names.contains(&"update_draft"));
+        assert!(names.contains(&"send_draft"));
         assert!(names.contains(&"read_message"));
         assert!(names.contains(&"download_attachments"));
         assert!(names.contains(&"list_accounts"));

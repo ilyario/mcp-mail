@@ -144,20 +144,23 @@ The command prints the sign-in URL on stderr, opens a browser, and receives the 
 
 ## Tools
 
-Each action is its own tool. `folder` is the mailbox that holds the message (default `INBOX`). Reading needs `uid`. `mark_messages`, `move_messages`, `delete_messages`, `archive_messages`, and `spam_messages` take `uid` or an array `uids`.
+Each action is its own tool. `folder` is the mailbox that holds the message (default `INBOX`). Reading needs `uid`. `mark_messages`, `move_messages`, `copy_messages`, `delete_messages`, `archive_messages`, and `spam_messages` take `uid` or an array `uids`.
 
 | Tool | What it does |
 | --- | --- |
-| `search_messages` | IMAP SEARCH. Filters: `from`, `to`, `cc`, `subject`, `body`, `text`, `since`, `before` (`YYYY-MM-DD`), `unseen`, `flagged`, `answered`, `larger`, `smaller`, `gmail_raw` (Gmail only), `limit` (default 20), `offset`. `folder` values `UNSEEN`, `FLAGGED`, and `ANSWERED` are read as that filter on `INBOX`. The response is the messages plus `total`. Search does not set `\Seen`. |
+| `search_messages` | IMAP SEARCH. Filters: `from`, `to`, `cc`, `subject`, `body`, `text`, `since`, `before` (`YYYY-MM-DD`), `unseen`, `flagged`, `answered`, `larger`, `smaller`, `gmail_raw` (Gmail only), `limit` (default 20), `offset`. `folder` values `UNSEEN`, `FLAGGED`, and `ANSWERED` are read as that filter on `INBOX`. Each message includes a `snippet` of at most 200 characters. The response is the messages plus `total`. Search does not set `\Seen`. |
 | `read_message` | One message: headers, `seen`, `flagged`, `answered`, `body`, `truncated`, and `list_unsubscribe` URLs. A long body is cut at about 48 KB. Reading does not change `\Seen`. |
 | `read_raw_message` | Every header, including `Received` and `Authentication-Results`. With `save_dir`, writes `{uid}_*.eml` and returns the path. |
-| `read_thread` | Messages in the same conversation in the current folder and in Sent, matched by `Message-ID`, `References`, and `In-Reply-To`, sorted by date. |
+| `read_thread` | Messages in the same conversation, matched by `Message-ID`, `References`, and `In-Reply-To`, sorted by date. When `[Gmail]/All Mail` exists, the search covers the current folder, Sent, and All Mail. Otherwise it covers every mailbox. The same message is returned once, preferring the folder you asked about. |
 | `send_message` | `to`, `cc`, and `bcc` as a string or an array, plus `subject`, `body`, optional `html`, `attachments` (local paths, 25 MB combined), and `from` (the account address or an alias). A copy is appended to Sent. For Gmail, `save_sent` defaults to false. |
 | `save_draft` | Same fields as `send_message`, but the message is appended to Drafts and is not sent. |
-| `reply_message` | Reply to `uid`. `reply_all: true` adds the other recipients, except your own addresses. `quote: true` quotes the original text. The original message is marked `\Answered`. |
-| `forward_message` | Forward `uid` to `to`, including the original attachments. The subject is `Fwd: …`. |
+| `update_draft` | Replaces draft `uid`. Fields you omit stay as they are in the saved draft. The previous UID is expunged. The response `uid` is the new draft. `folder` defaults to Drafts. |
+| `send_draft` | Sends draft `uid` and expunges it. `Bcc` is only on the SMTP envelope. A copy is appended to Sent, except Gmail where `save_sent` defaults to false. |
+| `reply_message` | Reply to `uid`. `reply_all: true` adds the other recipients, except your own addresses. `quote: true` quotes the original text. `attachments` are local paths. The original message is marked `\Answered`. A copy is appended to Sent, except Gmail where `save_sent` defaults to false. |
+| `forward_message` | Forward `uid` to `to`, including the original attachments. `attachments` adds more local files. The subject is `Fwd: …`. |
 | `mark_messages` | `flag`: `seen` (read), `unseen` (unread), `flagged`, `unflagged`, `answered`, `unanswered`. `keyword` adds an IMAP keyword, `keyword_remove` clears one. `labels_add` and `labels_remove` apply to Gmail. |
 | `move_messages` | `UID MOVE` into `to_folder`. |
+| `copy_messages` | `UID COPY` into `to_folder`. The original message stays where it is. |
 | `archive_messages` | Move to Archive. On Gmail this removes the Inbox label. |
 | `spam_messages` | Move to Junk. |
 | `delete_messages` | Without `permanent`, move to the `\Trash` mailbox (otherwise `Trash`, `Deleted`, `Deleted Items`, or `[Gmail]/Trash`). `permanent: true` sets `\Deleted` and runs `UID EXPUNGE` for those messages. |

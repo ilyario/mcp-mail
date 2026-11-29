@@ -193,6 +193,14 @@ impl ImapClient {
             .await
     }
 
+    pub async fn copy_messages(&self, folder: &str, uids: &str, to_folder: &str) -> Result<Value> {
+        let folder = folder.to_string();
+        let uids = uids.to_string();
+        let to_folder = to_folder.to_string();
+        self.blocking(move |client| copy_message_sync(client, &folder, &uids, &to_folder))
+            .await
+    }
+
     pub async fn delete_messages(
         &self,
         folder: &str,
@@ -640,7 +648,8 @@ fn list_messages_sync(client: &ImapClient, filter: &MessageFilter) -> Result<Mes
         sorted.sort_unstable();
         let total = sorted.len();
         let page = slice_page(&sorted, filter.limit, filter.offset);
-        let messages = fetch_summaries(client, session, page)?;
+        let mut messages = fetch_summaries(client, session, page)?;
+        attach_snippets(session, &mut messages);
         Ok(MessagePage { messages, total })
     })
 }
@@ -706,7 +715,41 @@ fn summary_json(client: &ImapClient, uid: u32, fetch: &imap::types::Fetch<'_>) -
         "seen": seen,
         "flagged": flagged,
         "answered": answered,
+        "snippet": "",
     }))
+}
+
+fn attach_snippets(session: &mut imap::Session<imap::Connection>, messages: &mut [Value]) {
+    if messages.is_empty() {
+        return;
+    }
+    let set = messages
+        .iter()
+        .filter_map(|message| message["uid"].as_u64())
+        .map(|uid| uid.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    if set.is_empty() {
+        return;
+    }
+    let Ok(fetches) = session.uid_fetch(set, "(UID BODY.PEEK[TEXT]<0.1024>)") else {
+        return;
+    };
+    for fetch in fetches.iter() {
+        let Some(uid) = fetch.uid else {
+            continue;
+        };
+        let Some(text) = fetch.text() else {
+            continue;
+        };
+        let snippet = message_text::snippet_from_bytes(text);
+        if let Some(message) = messages
+            .iter_mut()
+            .find(|message| message["uid"].as_u64() == Some(u64::from(uid)))
+        {
+            message["snippet"] = json!(snippet);
+        }
+    }
 }
 
 fn empty_fields() -> message_text::HeaderFields {
@@ -875,6 +918,29 @@ fn move_message_sync(
     })
 }
 
+fn copy_message_sync(
+    client: &ImapClient,
+    folder: &str,
+    uids: &str,
+    to_folder: &str,
+) -> Result<Value> {
+    let to_folder = to_folder.trim();
+    if to_folder.is_empty() {
+        return Err(anyhow!("Missing 'to_folder' parameter"));
+    }
+    with_session(client, |session| {
+        select_folder(client, session, folder)?;
+        session
+            .uid_copy(uids, to_folder)
+            .map_err(|err| anyhow!("Failed to copy message: {}", redact(client, err)))?;
+        Ok(json!({
+            "uids": uids,
+            "from_folder": folder,
+            "folder": to_folder,
+        }))
+    })
+}
+
 fn delete_message_sync(
     client: &ImapClient,
     folder: &str,
@@ -969,6 +1035,64 @@ fn first_appended_uid(appended: &imap::types::Appended) -> Option<u32> {
     }
 }
 
+pub fn thread_folders(current: &str, folders: &[ListedMailbox]) -> Vec<String> {
+    let mut names = vec![current.to_string()];
+    if let Some(sent) = choose_special_folder(MailboxRole::Sent, folders) {
+        push_folder(&mut names, &sent);
+    }
+    if let Some(all_mail) = folders.iter().find(|folder| is_all_mail(folder)) {
+        push_folder(&mut names, &all_mail.name);
+        return names;
+    }
+    for folder in folders {
+        push_folder(&mut names, &folder.name);
+    }
+    names
+}
+
+fn push_folder(names: &mut Vec<String>, name: &str) {
+    if names
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(name))
+    {
+        return;
+    }
+    names.push(name.to_string());
+}
+
+fn is_all_mail(folder: &ListedMailbox) -> bool {
+    if folder.name.eq_ignore_ascii_case("[Gmail]/All Mail") {
+        return true;
+    }
+    folder.role == Some(MailboxRole::Archive)
+        && folder.name.to_ascii_lowercase().contains("all mail")
+}
+
+pub fn dedupe_thread_messages(current_folder: &str, messages: Vec<Value>) -> Vec<Value> {
+    let mut index_by_id: HashMap<String, usize> = HashMap::new();
+    let mut kept = Vec::new();
+    for message in messages {
+        let id = message_text::normalize_message_id(message["message_id"].as_str().unwrap_or(""));
+        if id.is_empty() || id == "<>" {
+            kept.push(message);
+            continue;
+        }
+        let folder = message["folder"].as_str().unwrap_or("").to_string();
+        if let Some(index) = index_by_id.get(&id).copied() {
+            let existing = kept[index]["folder"].as_str().unwrap_or("");
+            if !existing.eq_ignore_ascii_case(current_folder)
+                && folder.eq_ignore_ascii_case(current_folder)
+            {
+                kept[index] = message;
+            }
+            continue;
+        }
+        index_by_id.insert(id, kept.len());
+        kept.push(message);
+    }
+    kept
+}
+
 fn thread_sync(client: &ImapClient, folder: &str, uid: u32) -> Result<Value> {
     let fetched = get_message_sync(client, folder, uid)?;
     let query = thread_query(
@@ -976,16 +1100,12 @@ fn thread_sync(client: &ImapClient, folder: &str, uid: u32) -> Result<Value> {
         &fetched.view.headers.references,
         &fetched.view.headers.in_reply_to,
     )?;
+    let listed = list_folders_sync(client)?;
     let mut messages = Vec::new();
-    let mut folders = vec![folder.to_string()];
-    if let Ok(sent) = special_folder(client, MailboxRole::Sent) {
-        if !sent.eq_ignore_ascii_case(folder) {
-            folders.push(sent);
-        }
-    }
-    for name in folders {
+    for name in thread_folders(folder, &listed) {
         messages.extend(search_folder(client, &name, &query)?);
     }
+    let mut messages = dedupe_thread_messages(folder, messages);
     messages.sort_by(|left, right| {
         date_key(left["date"].as_str().unwrap_or(""))
             .cmp(&date_key(right["date"].as_str().unwrap_or("")))
@@ -1004,6 +1124,7 @@ fn search_folder(client: &ImapClient, folder: &str, query: &str) -> Result<Vec<V
         let mut sorted: Vec<u32> = uids.into_iter().collect();
         sorted.sort_unstable();
         let mut messages = fetch_summaries(client, session, &sorted)?;
+        attach_snippets(session, &mut messages);
         for message in &mut messages {
             message["folder"] = json!(folder);
         }
@@ -1327,6 +1448,72 @@ mod tests {
             .as_deref(),
             Some("Sent")
         );
+        let mailboxes = vec![
+            ListedMailbox {
+                name: "INBOX".to_string(),
+                delimiter: None,
+                role: None,
+            },
+            ListedMailbox {
+                name: "Sent".to_string(),
+                delimiter: None,
+                role: Some(MailboxRole::Sent),
+            },
+            ListedMailbox {
+                name: "[Gmail]/All Mail".to_string(),
+                delimiter: Some("/".to_string()),
+                role: Some(MailboxRole::Archive),
+            },
+            ListedMailbox {
+                name: "Work".to_string(),
+                delimiter: None,
+                role: None,
+            },
+        ];
+        assert_eq!(
+            thread_folders("INBOX", &mailboxes),
+            vec![
+                "INBOX".to_string(),
+                "Sent".to_string(),
+                "[Gmail]/All Mail".to_string()
+            ]
+        );
+        let plain = vec![
+            ListedMailbox {
+                name: "INBOX".to_string(),
+                delimiter: None,
+                role: None,
+            },
+            ListedMailbox {
+                name: "Archive".to_string(),
+                delimiter: None,
+                role: Some(MailboxRole::Archive),
+            },
+            ListedMailbox {
+                name: "Work".to_string(),
+                delimiter: None,
+                role: None,
+            },
+        ];
+        assert_eq!(
+            thread_folders("Work", &plain),
+            vec![
+                "Work".to_string(),
+                "INBOX".to_string(),
+                "Archive".to_string()
+            ]
+        );
+        let duplicate = dedupe_thread_messages(
+            "INBOX",
+            vec![
+                json!({"message_id": "<a@b>", "folder": "Sent", "uid": 1}),
+                json!({"message_id": "<a@b>", "folder": "INBOX", "uid": 2}),
+                json!({"message_id": "", "folder": "INBOX", "uid": 3}),
+            ],
+        );
+        assert_eq!(duplicate.len(), 2);
+        assert_eq!(duplicate[0]["uid"], 2);
+        assert_eq!(duplicate[1]["uid"], 3);
         assert!(choose_special_folder(
             MailboxRole::Trash,
             &[ListedMailbox {

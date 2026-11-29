@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::config::models::Account;
 use crate::config::{uses_gmail, AccountsConfig};
-use crate::email::compose::{self, Outgoing, OutgoingAttachment};
+use crate::email::compose::{self, DraftPatch, DraftSource, Outgoing, OutgoingAttachment};
 use crate::email::imap_client::{self, FlagChange, ImapClient, MessageFilter};
 use crate::email::message_text::{self, references_header};
 use crate::email::mime_attachments;
@@ -59,12 +59,15 @@ impl Tool for MessagesTool {
         match action {
             "send" => send_message(&account_id, &account, &params).await,
             "draft" => save_draft(&account_id, &account, &params).await,
+            "update_draft" => update_draft(&account_id, &account, &params).await,
+            "send_draft" => send_draft(&account_id, &account, &params).await,
             "list" => list_messages(&account_id, &account, &params).await,
             "get" => get_message(&account_id, &account, &params).await,
             "raw" => raw_message(&account_id, &account, &params).await,
             "thread" => thread_message(&account_id, &account, &params).await,
             "mark" => mark_message(&account_id, &account, &params).await,
             "move" => move_message(&account_id, &account, &params).await,
+            "copy" => copy_message(&account_id, &account, &params).await,
             "delete" => delete_message(&account_id, &account, &params).await,
             "archive" => archive_message(&account_id, &account, &params).await,
             "spam" => spam_message(&account_id, &account, &params).await,
@@ -78,7 +81,7 @@ impl Tool for MessagesTool {
     fn input_schema(&self) -> Value {
         let mut properties = json!({});
         let fields = [
-            json!({"action": {"type": "string", "enum": ["list", "get", "raw", "thread", "send", "draft", "reply", "forward", "mark", "move", "delete", "archive", "spam", "unsubscribe"], "default": "list"}}),
+            json!({"action": {"type": "string", "enum": ["list", "get", "raw", "thread", "send", "draft", "update_draft", "send_draft", "reply", "forward", "mark", "move", "copy", "delete", "archive", "spam", "unsubscribe"], "default": "list"}}),
             json!({"account": {"type": "string", "description": "Account id or email address."}}),
             json!({"folder": {"type": "string", "default": "INBOX", "description": "Mailbox name, for example INBOX or Sent. Unread mail is unseen: true, not a folder named UNSEEN."}}),
             json!({"to_folder": {"type": "string"}}),
@@ -322,6 +325,16 @@ async fn mark_message(account_id: &str, account: &Account, params: &Value) -> Re
     Ok(result)
 }
 
+async fn copy_message(account_id: &str, account: &Account, params: &Value) -> Result<Value> {
+    let uids = uid_set(&require_uids(params)?)?;
+    let to_folder = param_string(params, "to_folder")
+        .ok_or_else(|| anyhow!("Missing 'to_folder' parameter"))?;
+    ImapClient::open(account_id, account.clone())
+        .await?
+        .copy_messages(&folder_of(params), &uids, &to_folder)
+        .await
+}
+
 async fn move_message(account_id: &str, account: &Account, params: &Value) -> Result<Value> {
     let uids = uid_set(&require_uids(params)?)?;
     let to_folder = param_string(params, "to_folder")
@@ -399,15 +412,18 @@ async fn reply_message(account_id: &str, account: &Account, params: &Value) -> R
             &fetched.view.body,
         ));
     }
-    let outgoing = outgoing_from(account, params, to, cc, subject, text, &[])?;
+    let files = compose::load_attachment_files(&param_strings(params, "attachments")?)?;
+    let outgoing = outgoing_from(account, params, to, cc, subject, text, &files)?;
     let mut outgoing = outgoing;
     outgoing.in_reply_to = Some(message_id.clone());
     outgoing.references = Some(references);
     let built = compose::build_outgoing(&outgoing)?;
+    let bytes = built.formatted();
     SmtpClient::open(account_id, account.clone())
         .await?
         .send_message(built)
         .await?;
+    let saved = save_sent_copy(account_id, account, params, &bytes).await?;
     let answered = client
         .set_flags(&folder, &uid.to_string(), FlagChange::Answered)
         .await
@@ -419,6 +435,8 @@ async fn reply_message(account_id: &str, account: &Account, params: &Value) -> R
         "subject": outgoing.subject,
         "in_reply_to": message_id,
         "answered": answered,
+        "saved_sent": saved.0,
+        "folder": saved.1,
     }))
 }
 
@@ -429,7 +447,7 @@ async fn forward_message(account_id: &str, account: &Account, params: &Value) ->
     let fetched = client.get_message(&folder, uid).await?;
     let raw = client.raw_message(&folder, uid).await?;
     let extracted = mime_attachments::extract_attachments(&raw)?;
-    let attachments = extracted
+    let mut attachments = extracted
         .into_iter()
         .map(|part| OutgoingAttachment {
             filename: part.filename,
@@ -437,6 +455,22 @@ async fn forward_message(account_id: &str, account: &Account, params: &Value) ->
             bytes: part.bytes,
         })
         .collect::<Vec<_>>();
+    let extra = compose::load_attachment_files(&param_strings(params, "attachments")?)?;
+    let total = attachments
+        .iter()
+        .map(|part| part.bytes.len() as u64)
+        .sum::<u64>()
+        + extra
+            .iter()
+            .map(|part| part.bytes.len() as u64)
+            .sum::<u64>();
+    if total > compose::MAX_ATTACHMENT_BYTES {
+        return Err(anyhow!(
+            "Attachments exceed {} bytes",
+            compose::MAX_ATTACHMENT_BYTES
+        ));
+    }
+    attachments.extend(extra);
     let note = params
         .get("body")
         .and_then(|value| value.as_str())
@@ -586,6 +620,117 @@ async fn save_draft(account_id: &str, account: &Account, params: &Value) -> Resu
     Ok(json!({ "draft": true, "folder": folder, "uid": uid }))
 }
 
+async fn update_draft(account_id: &str, account: &Account, params: &Value) -> Result<Value> {
+    let uid = require_uid(params)?;
+    let client = ImapClient::open(account_id, account.clone()).await?;
+    let folder = draft_folder(&client, params).await?;
+    let raw = client.raw_message(&folder, uid).await?;
+    let patch = draft_patch(params)?;
+    let source = compose::overlay_draft(compose::draft_source(&raw)?, &patch);
+    let outgoing = outgoing_from_draft(account, source, patch.from.as_deref())?;
+    let bytes = compose::build_outgoing(&outgoing)?.formatted();
+    let new_uid = client.append_message(&folder, bytes, false, true).await?;
+    client
+        .delete_messages(&folder, &uid.to_string(), true)
+        .await?;
+    Ok(json!({ "draft": true, "folder": folder, "uid": new_uid }))
+}
+
+async fn send_draft(account_id: &str, account: &Account, params: &Value) -> Result<Value> {
+    let uid = require_uid(params)?;
+    let client = ImapClient::open(account_id, account.clone()).await?;
+    let folder = draft_folder(&client, params).await?;
+    let raw = client.raw_message(&folder, uid).await?;
+    let source = compose::draft_source(&raw)?;
+    let outgoing = outgoing_from_draft(account, source, None)?;
+    let built = compose::build_outgoing(&outgoing)?;
+    let bytes = built.formatted();
+    SmtpClient::open(account_id, account.clone())
+        .await?
+        .send_message(built)
+        .await?;
+    let saved = save_sent_copy(account_id, account, params, &bytes).await?;
+    client
+        .delete_messages(&folder, &uid.to_string(), true)
+        .await?;
+    Ok(json!({
+        "sent": true,
+        "to": outgoing.to,
+        "cc": outgoing.cc,
+        "bcc": outgoing.bcc,
+        "subject": outgoing.subject,
+        "saved_sent": saved.0,
+        "folder": saved.1,
+    }))
+}
+
+async fn draft_folder(client: &ImapClient, params: &Value) -> Result<String> {
+    if params.get("folder").is_some() {
+        return Ok(folder_of(params));
+    }
+    let folders = client.list_folders().await?;
+    imap_client::choose_special_folder(imap_client::MailboxRole::Drafts, &folders)
+        .ok_or_else(|| anyhow!("Drafts folder not found"))
+}
+
+fn draft_patch(params: &Value) -> Result<DraftPatch> {
+    Ok(DraftPatch {
+        from: present_string(params, "from"),
+        to: present_list(params, "to")?,
+        cc: present_list(params, "cc")?,
+        bcc: present_list(params, "bcc")?,
+        subject: present_string(params, "subject"),
+        text: present_string(params, "body"),
+        html: present_string(params, "html"),
+        attachments: if params.get("attachments").is_some() {
+            Some(compose::load_attachment_files(&param_strings(
+                params,
+                "attachments",
+            )?)?)
+        } else {
+            None
+        },
+    })
+}
+
+fn present_string(params: &Value, key: &str) -> Option<String> {
+    params
+        .get(key)
+        .and_then(|value| value.as_str())
+        .map(|value| value.trim().to_string())
+}
+
+fn present_list(params: &Value, key: &str) -> Result<Option<Vec<String>>> {
+    if params.get(key).is_none() {
+        return Ok(None);
+    }
+    Ok(Some(param_strings(params, key)?))
+}
+
+fn outgoing_from_draft(
+    account: &Account,
+    source: DraftSource,
+    from_override: Option<&str>,
+) -> Result<Outgoing> {
+    let from = match from_override {
+        Some(from) if !from.trim().is_empty() => compose::resolve_from(account, Some(from))?,
+        _ if source.from.is_empty() => compose::resolve_from(account, None)?,
+        _ => compose::resolve_from(account, Some(&source.from))?,
+    };
+    Ok(Outgoing {
+        from,
+        to: source.to,
+        cc: source.cc,
+        bcc: source.bcc,
+        subject: source.subject,
+        text: source.text,
+        html: source.html,
+        attachments: source.attachments,
+        in_reply_to: None,
+        references: None,
+    })
+}
+
 fn outgoing_from(
     account: &Account,
     params: &Value,
@@ -706,6 +851,9 @@ mod tests {
             "forward",
             "raw",
             "thread",
+            "copy",
+            "update_draft",
+            "send_draft",
         ] {
             let err = tool
                 .call(json!({

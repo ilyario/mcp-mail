@@ -116,6 +116,112 @@ pub fn quote_original(date: &str, from: &str, body: &str) -> String {
     out
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftSource {
+    pub from: String,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub bcc: Vec<String>,
+    pub subject: String,
+    pub text: String,
+    pub html: Option<String>,
+    pub attachments: Vec<OutgoingAttachment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DraftPatch {
+    pub from: Option<String>,
+    pub to: Option<Vec<String>>,
+    pub cc: Option<Vec<String>>,
+    pub bcc: Option<Vec<String>>,
+    pub subject: Option<String>,
+    pub text: Option<String>,
+    pub html: Option<String>,
+    pub attachments: Option<Vec<OutgoingAttachment>>,
+}
+
+pub fn draft_source(raw: &[u8]) -> Result<DraftSource> {
+    let parsed = mailparse::parse_mail(raw).context("Failed to parse message")?;
+    let view = message_text::parse_message_view(raw)?;
+    let bcc = parsed
+        .headers
+        .iter()
+        .filter(|header| header.get_key().eq_ignore_ascii_case("bcc"))
+        .map(|header| header.get_value())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok(DraftSource {
+        from: message_text::first_address(&view.headers.from).unwrap_or_default(),
+        to: message_text::addresses(&view.headers.to),
+        cc: message_text::addresses(&view.headers.cc),
+        bcc: message_text::addresses(&bcc),
+        subject: view.headers.subject,
+        text: view.body,
+        html: html_part(&parsed),
+        attachments: crate::email::mime_attachments::extract_attachments(raw)?
+            .into_iter()
+            .map(|part| OutgoingAttachment {
+                filename: part.filename,
+                content_type: part.content_type,
+                bytes: part.bytes,
+            })
+            .collect(),
+    })
+}
+
+pub fn overlay_draft(mut source: DraftSource, patch: &DraftPatch) -> DraftSource {
+    if let Some(from) = &patch.from {
+        source.from = from.clone();
+    }
+    if let Some(to) = &patch.to {
+        source.to = to.clone();
+    }
+    if let Some(cc) = &patch.cc {
+        source.cc = cc.clone();
+    }
+    if let Some(bcc) = &patch.bcc {
+        source.bcc = bcc.clone();
+    }
+    if let Some(subject) = &patch.subject {
+        source.subject = subject.clone();
+    }
+    if let Some(text) = &patch.text {
+        source.text = text.clone();
+    }
+    if let Some(html) = &patch.html {
+        let html = html.trim();
+        source.html = if html.is_empty() {
+            None
+        } else {
+            Some(html.to_string())
+        };
+    }
+    if let Some(attachments) = &patch.attachments {
+        source.attachments = attachments.clone();
+    }
+    source
+}
+
+fn html_part(parsed: &mailparse::ParsedMail<'_>) -> Option<String> {
+    for part in parsed.parts() {
+        if !part.subparts.is_empty() {
+            continue;
+        }
+        if part.get_content_disposition().disposition == mailparse::DispositionType::Attachment {
+            continue;
+        }
+        if part.ctype.mimetype.eq_ignore_ascii_case("text/html") {
+            if let Ok(text) = part.get_body() {
+                let text = text.trim();
+                if !text.is_empty() {
+                    return Some(text.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn forward_subject(subject: &str) -> String {
     let subject = subject.trim();
     if subject.len() >= 4 && subject[..4].eq_ignore_ascii_case("fwd:") {
@@ -336,6 +442,46 @@ mod tests {
             .iter()
             .any(|address| address == "two@example.com"));
         assert!(!raw.contains("app-secret"));
+    }
+
+    #[test]
+    fn overlay_keeps_fields_that_were_not_passed() {
+        let raw = concat!(
+            "From: User <user@example.com>\r\n",
+            "To: Ann <ann@example.com>\r\n",
+            "Cc: Bob <bob@example.com>\r\n",
+            "Bcc: hidden@example.com\r\n",
+            "Subject: Old\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/alternative; boundary=b\r\n",
+            "\r\n",
+            "--b\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "\r\n",
+            "old text\r\n",
+            "--b\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            "\r\n",
+            "<p>old html</p>\r\n",
+            "--b--\r\n",
+        );
+        let source = draft_source(raw.as_bytes()).unwrap();
+        assert_eq!(source.from, "user@example.com");
+        assert_eq!(source.to, vec!["ann@example.com"]);
+        assert_eq!(source.cc, vec!["bob@example.com"]);
+        assert_eq!(source.bcc, vec!["hidden@example.com"]);
+        assert_eq!(source.html.as_deref(), Some("<p>old html</p>"));
+        let patched = overlay_draft(
+            source,
+            &DraftPatch {
+                text: Some("new text".to_string()),
+                ..DraftPatch::default()
+            },
+        );
+        assert_eq!(patched.text, "new text");
+        assert_eq!(patched.subject, "Old");
+        assert_eq!(patched.to, vec!["ann@example.com"]);
+        assert_eq!(patched.html.as_deref(), Some("<p>old html</p>"));
     }
 
     #[test]

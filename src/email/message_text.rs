@@ -214,6 +214,19 @@ fn numeric_entity(entity: &str) -> Option<char> {
     char::from_u32(code)
 }
 
+pub const SNIPPET_CHARS: usize = 200;
+
+/// Короткий текст для списка писем: теги сняты, пробелы схлопнуты, не длиннее 200 символов.
+pub fn snippet_text(raw: &str) -> String {
+    let text = html_to_text(raw);
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(SNIPPET_CHARS).collect()
+}
+
+pub fn snippet_from_bytes(bytes: &[u8]) -> String {
+    snippet_text(&String::from_utf8_lossy(bytes))
+}
+
 pub fn truncate_body(text: String) -> (String, bool) {
     if text.len() <= BODY_LIMIT {
         return (text, false);
@@ -357,6 +370,13 @@ mod tests {
         );
         let view = parse_message_view(raw.as_bytes()).unwrap();
         assert_eq!(view.body, "Plain body\n");
+        assert_eq!(
+            snippet_text("<p>Hello&nbsp;<b>world</b></p>"),
+            "Hello world"
+        );
+        assert_eq!(snippet_text("   "), "");
+        let long = "ё".repeat(250);
+        assert_eq!(snippet_text(&long).chars().count(), SNIPPET_CHARS);
         assert!(!view.truncated);
         assert_eq!(view.headers.from, "Lab <lab@example.com>");
         assert_eq!(view.headers.reply_to, "Reply <reply@example.com>");

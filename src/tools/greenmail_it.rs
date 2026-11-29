@@ -197,6 +197,8 @@ async fn greenmail_covers_send_search_folders_and_accounts() {
     let subject = format!("features-{stamp}");
     let file = std::env::temp_dir().join(format!("mcp-mail-{stamp}.txt"));
     std::fs::write(&file, b"attachment-body").unwrap();
+    let extra = std::env::temp_dir().join(format!("mcp-mail-extra-{stamp}.txt"));
+    std::fs::write(&extra, b"extra-note").unwrap();
 
     let sent = messages
         .call(json!({
@@ -241,6 +243,43 @@ async fn greenmail_covers_send_search_folders_and_accounts() {
         .unwrap();
     assert_eq!(draft["draft"], true);
     assert_eq!(draft["folder"], "Drafts");
+    let draft_uid = draft["uid"].as_u64().expect("draft uid");
+    let updated = messages
+        .call(json!({
+            "action": "update_draft",
+            "account": "it",
+            "uid": draft_uid,
+            "body": "revised draft"
+        }))
+        .await
+        .unwrap();
+    assert_eq!(updated["draft"], true);
+    let updated_uid = updated["uid"].as_u64().expect("updated draft uid");
+    assert_ne!(updated_uid, draft_uid);
+    let revised = messages
+        .call(json!({
+            "action": "get",
+            "account": "it",
+            "folder": "Drafts",
+            "uid": updated_uid
+        }))
+        .await
+        .unwrap();
+    assert!(revised["body"].as_str().unwrap().contains("revised draft"));
+    assert!(revised["subject"].as_str().unwrap().contains("draft-"));
+    let sent_draft = messages
+        .call(json!({
+            "action": "send_draft",
+            "account": "it",
+            "uid": updated_uid,
+            "save_sent": false
+        }))
+        .await
+        .unwrap();
+    assert_eq!(sent_draft["sent"], true);
+    assert_eq!(sent_draft["saved_sent"], false);
+    let sent_draft_uid = wait_uid(&client, "INBOX", &format!("draft-{stamp}")).await;
+    assert_ne!(sent_draft_uid, 0);
 
     let forwarded = messages
         .call(json!({
@@ -248,7 +287,8 @@ async fn greenmail_covers_send_search_folders_and_accounts() {
             "account": "it",
             "uid": inbox_uid,
             "to": account.email,
-            "body": "see attached"
+            "body": "see attached",
+            "attachments": [extra.to_string_lossy()]
         }))
         .await
         .unwrap();
@@ -263,6 +303,7 @@ async fn greenmail_covers_send_search_folders_and_accounts() {
         .unwrap()
         .ends_with(".txt"));
     assert!(fwd_files["attachments"][0]["size"].as_u64().unwrap() >= 16);
+    assert!(fwd_files["attachments"].as_array().unwrap().len() >= 2);
 
     let replied = messages
         .call(json!({
@@ -271,11 +312,13 @@ async fn greenmail_covers_send_search_folders_and_accounts() {
             "uid": inbox_uid,
             "body": "thanks",
             "reply_all": true,
-            "quote": true
+            "quote": true,
+            "attachments": [file.to_string_lossy()]
         }))
         .await
         .unwrap();
     assert_eq!(replied["answered"], true);
+    assert_eq!(replied["saved_sent"], true);
     assert_eq!(replied["cc"][0], "copy@example.com");
     let reply_uid = wait_uid(&client, "INBOX", &format!("Re: {subject}")).await;
     let reply = messages
@@ -283,6 +326,14 @@ async fn greenmail_covers_send_search_folders_and_accounts() {
         .await
         .unwrap();
     assert!(reply["body"].as_str().unwrap().contains("> greenmail body"));
+    let reply_files = attachments
+        .call(json!({"action": "list", "account": "it", "uid": reply_uid}))
+        .await
+        .unwrap();
+    assert!(reply_files["attachments"][0]["filename"]
+        .as_str()
+        .unwrap()
+        .ends_with(".txt"));
     let original = messages
         .call(json!({"action": "get", "account": "it", "uid": inbox_uid}))
         .await
@@ -325,7 +376,28 @@ async fn greenmail_covers_send_search_folders_and_accounts() {
         .await
         .unwrap();
     assert_eq!(page["messages"].as_array().unwrap().len(), 1);
+    assert!(page["messages"][0]["snippet"]
+        .as_str()
+        .unwrap()
+        .contains("greenmail"));
     assert!(page["total"].as_u64().unwrap() >= 1);
+    let copied = messages
+        .call(json!({
+            "action": "copy",
+            "account": "it",
+            "uid": inbox_uid,
+            "to_folder": "Archive"
+        }))
+        .await
+        .unwrap();
+    assert_eq!(copied["folder"], "Archive");
+    let archive_uid = wait_uid(&client, "Archive", &subject).await;
+    assert_ne!(archive_uid, 0);
+    let still_there = messages
+        .call(json!({"action": "get", "account": "it", "uid": inbox_uid}))
+        .await
+        .unwrap();
+    assert_eq!(still_there["uid"].as_u64(), Some(u64::from(inbox_uid)));
     let older = messages
         .call(json!({
             "action": "list",
@@ -472,6 +544,7 @@ async fn greenmail_covers_send_search_folders_and_accounts() {
     assert!(!checked.to_string().contains(&account.password));
     let _ = first_uid;
     let _ = std::fs::remove_file(file);
+    let _ = std::fs::remove_file(extra);
 }
 
 fn it_account() -> crate::config::models::Account {

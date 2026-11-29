@@ -185,6 +185,22 @@ fn message_specs() -> Vec<Spec> {
             ),
         },
         Spec {
+            name: "copy_messages",
+            description: "Copy messages into to_folder with UID COPY. The originals stay in folder. Pass uid or uids.",
+            action: "copy",
+            schema: schema(
+                props([
+                    account_field(),
+                    folder_field(FOLDER),
+                    uid_field(),
+                    uids_field("Message UIDs. Use this or uid."),
+                    ("to_folder", json!({"type": "string", "description": "Destination mailbox."})),
+                ]),
+                &["account", "to_folder"],
+                Some(uid_choice()),
+            ),
+        },
+        Spec {
             name: "move_messages",
             description: "Move messages into to_folder with UID MOVE. Pass uid or uids.",
             action: "move",
@@ -241,6 +257,36 @@ fn message_specs() -> Vec<Spec> {
             schema: schema(compose_fields(false), &["account"], None),
         },
         Spec {
+            name: "update_draft",
+            description: "Replace a saved draft. Omitted fields stay as they are. The old UID is expunged and the response uid is the new draft.",
+            action: "update_draft",
+            schema: schema(
+                {
+                    let mut fields = compose_fields(false);
+                    fields.insert("folder".to_string(), json!({"type": "string", "description": "Mailbox that holds the draft. Default Drafts."}));
+                    fields.insert("uid".to_string(), json!({"type": "integer", "description": "Draft UID to replace."}));
+                    fields
+                },
+                &["account", "uid"],
+                None,
+            ),
+        },
+        Spec {
+            name: "send_draft",
+            description: "Send a saved draft, append a copy to Sent unless save_sent is false, then expunge the draft. Bcc stays on the envelope only.",
+            action: "send_draft",
+            schema: schema(
+                props([
+                    account_field(),
+                    ("folder", json!({"type": "string", "description": "Mailbox that holds the draft. Default Drafts."})),
+                    uid_field(),
+                    ("save_sent", json!({"type": "boolean", "description": "Append a copy to Sent. Defaults to true except for Gmail."})),
+                ]),
+                &["account", "uid"],
+                None,
+            ),
+        },
+        Spec {
             name: "reply_message",
             description: "Reply to one message. reply_all adds the other recipients except your own addresses. quote includes the original text. The original message is marked \\Answered.",
             action: "reply",
@@ -258,6 +304,7 @@ fn message_specs() -> Vec<Spec> {
                     ("html", json!({"type": "string"})),
                     ("reply_all", json!({"type": "boolean", "default": false})),
                     ("quote", json!({"type": "boolean", "default": false, "description": "Quote the original message."})),
+                    ("attachments", json!({"type": "array", "items": {"type": "string"}, "description": "Local file paths to attach. Combined size limit is 25 MB."})),
                     ("save_sent", json!({"type": "boolean", "description": "Append a copy to Sent. Defaults to true except for Gmail."})),
                 ]),
                 &["account", "uid", "body"],
@@ -280,6 +327,7 @@ fn message_specs() -> Vec<Spec> {
                     ("subject", json!({"type": "string"})),
                     ("from", json!({"type": "string", "description": "Account address or an alias."})),
                     ("html", json!({"type": "string"})),
+                    ("attachments", json!({"type": "array", "items": {"type": "string"}, "description": "Extra local file paths to attach after the original attachments. Combined size limit is 25 MB."})),
                     ("save_sent", json!({"type": "boolean", "description": "Append a copy to Sent. Defaults to true except for Gmail."})),
                 ]),
                 &["account", "uid", "to"],
