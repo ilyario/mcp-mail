@@ -65,6 +65,8 @@ impl Default for MessageFilter {
 pub struct MessagePage {
     pub messages: Vec<Value>,
     pub total: usize,
+    pub folders: Vec<String>,
+    pub errors: Vec<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,6 +103,7 @@ pub struct ListedMailbox {
     pub name: String,
     pub delimiter: Option<String>,
     pub role: Option<MailboxRole>,
+    pub selectable: bool,
 }
 
 impl ImapClient {
@@ -627,6 +630,7 @@ fn list_mailboxes(
                 name: folder.name().to_string(),
                 delimiter: folder.delimiter().map(str::to_string),
                 role,
+                selectable: !folder.attributes().iter().any(is_noselect),
             }
         })
         .collect())
@@ -639,6 +643,9 @@ fn list_folders_sync(client: &ImapClient) -> Result<Vec<ListedMailbox>> {
 fn list_messages_sync(client: &ImapClient, filter: &MessageFilter) -> Result<MessagePage> {
     let allow_gmail = crate::config::uses_gmail(&client.account);
     let query = build_imap_search(filter, allow_gmail)?;
+    if filter.folder == "*" {
+        return list_incoming_sync(client, filter, &query);
+    }
     with_session(client, |session| {
         select_folder(client, session, &filter.folder)?;
         let uids = session
@@ -649,8 +656,170 @@ fn list_messages_sync(client: &ImapClient, filter: &MessageFilter) -> Result<Mes
         let total = sorted.len();
         let page = slice_page(&sorted, filter.limit, filter.offset);
         let messages = fetch_summaries(client, session, page)?;
-        Ok(MessagePage { messages, total })
+        Ok(MessagePage {
+            messages,
+            total,
+            folders: Vec::new(),
+            errors: Vec::new(),
+        })
     })
+}
+
+struct DatedHit {
+    folder: String,
+    uid: u32,
+    date: i64,
+}
+
+fn list_incoming_sync(
+    client: &ImapClient,
+    filter: &MessageFilter,
+    query: &str,
+) -> Result<MessagePage> {
+    with_session(client, |session| {
+        let mailboxes = list_mailboxes(client, session)?;
+        let names = incoming_folders(&mailboxes);
+        let mut searched = Vec::new();
+        let mut errors = Vec::new();
+        let mut pending = Vec::new();
+        for name in names {
+            match search_folder_uids(client, session, &name, query) {
+                Ok(uids) => {
+                    searched.push(name.clone());
+                    if !uids.is_empty() {
+                        pending.push((name, uids));
+                    }
+                }
+                Err(err) => errors.push(json!({ "folder": name, "error": err.to_string() })),
+            }
+        }
+        let mut hits = Vec::new();
+        for (name, uids) in pending {
+            let dates = match fetch_internal_dates(client, session, &name, &uids) {
+                Ok(dates) => dates,
+                Err(err) => {
+                    errors.push(json!({ "folder": name, "error": err.to_string() }));
+                    HashMap::new()
+                }
+            };
+            for uid in uids {
+                let date = dates.get(&uid).copied().unwrap_or(0);
+                hits.push(DatedHit {
+                    folder: name.clone(),
+                    uid,
+                    date,
+                });
+            }
+        }
+        hits.sort_by(|left, right| {
+            left.date
+                .cmp(&right.date)
+                .then(left.uid.cmp(&right.uid))
+                .then(left.folder.cmp(&right.folder))
+        });
+        let total = hits.len();
+        let page = slice_page(&hits, filter.limit, filter.offset);
+        let messages = fetch_page_summaries(client, session, page, &mut errors)?;
+        Ok(MessagePage {
+            messages,
+            total,
+            folders: searched,
+            errors,
+        })
+    })
+}
+
+fn search_folder_uids(
+    client: &ImapClient,
+    session: &mut imap::Session<imap::Connection>,
+    folder: &str,
+    query: &str,
+) -> Result<Vec<u32>> {
+    select_folder(client, session, folder)?;
+    let uids = session
+        .uid_search(query)
+        .map_err(|err| anyhow!("Failed to search messages: {}", redact(client, err)))?;
+    let mut sorted: Vec<u32> = uids.into_iter().collect();
+    sorted.sort_unstable();
+    Ok(sorted)
+}
+
+fn fetch_internal_dates(
+    client: &ImapClient,
+    session: &mut imap::Session<imap::Connection>,
+    folder: &str,
+    uids: &[u32],
+) -> Result<HashMap<u32, i64>> {
+    select_folder(client, session, folder)?;
+    let mut dates = HashMap::new();
+    for chunk in uids.chunks(200) {
+        let set = chunk
+            .iter()
+            .map(|uid| uid.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let fetches = session
+            .uid_fetch(set, "(UID INTERNALDATE)")
+            .map_err(|err| anyhow!("Failed to read message dates: {}", redact(client, err)))?;
+        for fetch in fetches.iter() {
+            let Some(uid) = fetch.uid else {
+                continue;
+            };
+            if let Some(date) = fetch.internal_date() {
+                dates.insert(uid, date.timestamp());
+            }
+        }
+    }
+    Ok(dates)
+}
+
+fn fetch_page_summaries(
+    client: &ImapClient,
+    session: &mut imap::Session<imap::Connection>,
+    page: &[DatedHit],
+    errors: &mut Vec<Value>,
+) -> Result<Vec<Value>> {
+    let mut order: Vec<(String, Vec<u32>)> = Vec::new();
+    for hit in page {
+        if let Some((_, uids)) = order
+            .iter_mut()
+            .find(|(folder, _)| folder.eq_ignore_ascii_case(&hit.folder))
+        {
+            uids.push(hit.uid);
+        } else {
+            order.push((hit.folder.clone(), vec![hit.uid]));
+        }
+    }
+    let mut fetched = HashMap::new();
+    for (folder, uids) in order {
+        match select_and_summarize(client, session, &folder, &uids) {
+            Ok(messages) => {
+                for message in messages {
+                    let uid = message["uid"].as_u64().unwrap_or(0) as u32;
+                    fetched.insert((folder.clone(), uid), message);
+                }
+            }
+            Err(err) => errors.push(json!({ "folder": folder, "error": err.to_string() })),
+        }
+    }
+    Ok(page
+        .iter()
+        .filter_map(|hit| fetched.get(&(hit.folder.clone(), hit.uid)).cloned())
+        .collect())
+}
+
+fn select_and_summarize(
+    client: &ImapClient,
+    session: &mut imap::Session<imap::Connection>,
+    folder: &str,
+    uids: &[u32],
+) -> Result<Vec<Value>> {
+    select_folder(client, session, folder)?;
+    let mut messages = fetch_summaries(client, session, uids)?;
+    for message in &mut messages {
+        message["folder"] = json!(folder);
+    }
+    Ok(messages)
 }
 
 fn fetch_summaries(
@@ -1047,6 +1216,52 @@ fn is_all_mail(folder: &ListedMailbox) -> bool {
         && folder.name.to_ascii_lowercase().contains("all mail")
 }
 
+fn is_noselect(attr: &impl std::fmt::Debug) -> bool {
+    format!("{attr:?}") == "NoSelect"
+}
+
+/// `*` searches mail that arrives: INBOX and user folders. Sent, Drafts, Trash,
+/// Spam, and Archive stay out. Gmail All Mail already contains those labels, so
+/// the search is All Mail plus Spam.
+pub fn incoming_folders(folders: &[ListedMailbox]) -> Vec<String> {
+    if let Some(all_mail) = folders
+        .iter()
+        .find(|folder| folder.selectable && is_all_mail(folder))
+    {
+        let mut names = vec![all_mail.name.clone()];
+        let selectable = folders
+            .iter()
+            .filter(|folder| folder.selectable)
+            .cloned()
+            .collect::<Vec<_>>();
+        if let Some(spam) = choose_special_folder(MailboxRole::Junk, &selectable) {
+            push_folder(&mut names, &spam);
+        }
+        return names;
+    }
+    let mut names = Vec::new();
+    for folder in folders.iter().filter(|folder| folder.selectable) {
+        if is_incoming_excluded(folder) {
+            continue;
+        }
+        push_folder(&mut names, &folder.name);
+    }
+    names
+}
+
+fn is_incoming_excluded(folder: &ListedMailbox) -> bool {
+    matches!(
+        folder.role,
+        Some(
+            MailboxRole::Sent
+                | MailboxRole::Drafts
+                | MailboxRole::Archive
+                | MailboxRole::Junk
+                | MailboxRole::Trash
+        )
+    ) || is_known_special(&folder.name)
+}
+
 pub fn dedupe_thread_messages(current_folder: &str, messages: Vec<Value>) -> Vec<Value> {
     let mut index_by_id: HashMap<String, usize> = HashMap::new();
     let mut kept = Vec::new();
@@ -1196,6 +1411,7 @@ fn is_known_special(name: &str) -> bool {
                 name: name.to_string(),
                 delimiter: None,
                 role: None,
+                selectable: true,
             }],
         )
         .is_some()
@@ -1391,11 +1607,13 @@ mod tests {
                 name: "Trash".to_string(),
                 delimiter: Some("/".to_string()),
                 role: None,
+                selectable: true,
             },
             ListedMailbox {
                 name: "Deleted Items".to_string(),
                 delimiter: None,
                 role: Some(MailboxRole::Trash),
+                selectable: true,
             },
         ];
         assert_eq!(
@@ -1409,6 +1627,7 @@ mod tests {
                     name: "[Gmail]/Trash".to_string(),
                     delimiter: None,
                     role: None,
+                    selectable: true,
                 }]
             )
             .as_deref(),
@@ -1421,6 +1640,7 @@ mod tests {
                     name: "Sent".to_string(),
                     delimiter: None,
                     role: None,
+                    selectable: true,
                 }]
             )
             .as_deref(),
@@ -1431,21 +1651,25 @@ mod tests {
                 name: "INBOX".to_string(),
                 delimiter: None,
                 role: None,
+                selectable: true,
             },
             ListedMailbox {
                 name: "Sent".to_string(),
                 delimiter: None,
                 role: Some(MailboxRole::Sent),
+                selectable: true,
             },
             ListedMailbox {
                 name: "[Gmail]/All Mail".to_string(),
                 delimiter: Some("/".to_string()),
                 role: Some(MailboxRole::Archive),
+                selectable: true,
             },
             ListedMailbox {
                 name: "Work".to_string(),
                 delimiter: None,
                 role: None,
+                selectable: true,
             },
         ];
         assert_eq!(
@@ -1461,16 +1685,19 @@ mod tests {
                 name: "INBOX".to_string(),
                 delimiter: None,
                 role: None,
+                selectable: true,
             },
             ListedMailbox {
                 name: "Archive".to_string(),
                 delimiter: None,
                 role: Some(MailboxRole::Archive),
+                selectable: true,
             },
             ListedMailbox {
                 name: "Work".to_string(),
                 delimiter: None,
                 role: None,
+                selectable: true,
             },
         ];
         assert_eq!(
@@ -1502,9 +1729,50 @@ mod tests {
                 name: "INBOX".to_string(),
                 delimiter: None,
                 role: None,
+                selectable: true,
             }]
         )
         .is_none());
+    }
+
+    #[test]
+    fn incoming_folders_cover_user_mail_and_gmail_without_duplicates() {
+        let gmail = vec![
+            mailbox("INBOX", None, true),
+            mailbox("[Gmail]", None, false),
+            mailbox("[Gmail]/All Mail", None, true),
+            mailbox("[Gmail]/Spam", Some(MailboxRole::Junk), true),
+            mailbox("[Gmail]/Sent Mail", Some(MailboxRole::Sent), true),
+            mailbox("Work", None, true),
+        ];
+        assert_eq!(
+            incoming_folders(&gmail),
+            vec!["[Gmail]/All Mail".to_string(), "[Gmail]/Spam".to_string()]
+        );
+
+        let plain = vec![
+            mailbox("INBOX", None, true),
+            mailbox("Work", None, true),
+            mailbox("Sent", Some(MailboxRole::Sent), true),
+            mailbox("Drafts", None, true),
+            mailbox("Trash", None, true),
+            mailbox("Spam", None, true),
+            mailbox("Archive", Some(MailboxRole::Archive), true),
+            mailbox("Parent", None, false),
+        ];
+        assert_eq!(
+            incoming_folders(&plain),
+            vec!["INBOX".to_string(), "Work".to_string()]
+        );
+    }
+
+    fn mailbox(name: &str, role: Option<MailboxRole>, selectable: bool) -> ListedMailbox {
+        ListedMailbox {
+            name: name.to_string(),
+            delimiter: None,
+            role,
+            selectable,
+        }
     }
 
     #[test]

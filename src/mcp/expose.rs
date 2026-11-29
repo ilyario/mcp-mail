@@ -91,12 +91,12 @@ fn message_specs() -> Vec<Spec> {
     vec![
         Spec {
             name: "search_messages",
-            description: "Search messages in a mailbox. Does not set \\Seen. Unread mail is unseen: true, not a folder named UNSEEN.",
+            description: "Search messages in a mailbox. Does not set \\Seen. Unread mail is unseen: true, not a folder named UNSEEN. To check mail, pass folder \"*\" and unseen true. * searches INBOX and user folders and skips Sent, Drafts, Trash, Spam, and Archive. On Gmail, * searches [Gmail]/All Mail and Spam so labels are not duplicated.",
             action: "list",
             schema: schema(
                 props([
                     account_field(),
-                    folder_field("Mailbox name, for example INBOX or Sent. Default INBOX. UNSEEN, FLAGGED, and ANSWERED select that filter on INBOX."),
+                    folder_field("Mailbox name, for example INBOX or Sent. Default INBOX. * searches every incoming folder. UNSEEN, FLAGGED, and ANSWERED select that filter on INBOX."),
                     ("from", json!({"type": "string", "description": "IMAP FROM."})),
                     ("to", json!({"description": "IMAP TO. A string or an array."})),
                     ("cc", json!({"description": "IMAP CC."})),

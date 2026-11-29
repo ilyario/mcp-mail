@@ -83,7 +83,7 @@ impl Tool for MessagesTool {
         let fields = [
             json!({"action": {"type": "string", "enum": ["list", "get", "raw", "thread", "send", "draft", "update_draft", "send_draft", "reply", "forward", "mark", "move", "copy", "delete", "archive", "spam", "unsubscribe"], "default": "list"}}),
             json!({"account": {"type": "string", "description": "Account id or email address."}}),
-            json!({"folder": {"type": "string", "default": "INBOX", "description": "Mailbox name, for example INBOX or Sent. Unread mail is unseen: true, not a folder named UNSEEN."}}),
+            json!({"folder": {"type": "string", "default": "INBOX", "description": "Mailbox name, for example INBOX or Sent. * searches every incoming folder. Unread mail is unseen: true, not a folder named UNSEEN."}}),
             json!({"to_folder": {"type": "string"}}),
             json!({"uid": {"type": "integer"}}),
             json!({"uids": {"type": "array", "items": {"type": "integer"}, "description": "Several UIDs for mark, move, delete, archive, and spam."}}),
@@ -135,11 +135,17 @@ async fn list_messages(account_id: &str, account: &Account, params: &Value) -> R
     let limit = param_u64_opt(params, "limit")?.unwrap_or(20) as usize;
     let offset = param_u64_opt(params, "offset")?.unwrap_or(0) as usize;
     let filter = search_filter(params, limit, offset)?;
+    let across_folders = filter.folder == "*";
     let page = ImapClient::open(account_id, account.clone())
         .await?
         .list_messages(filter)
         .await?;
-    Ok(json!({ "messages": page.messages, "total": page.total }))
+    let mut result = json!({ "messages": page.messages, "total": page.total });
+    if across_folders {
+        result["folders"] = json!(page.folders);
+        result["errors"] = json!(page.errors);
+    }
+    Ok(result)
 }
 
 fn search_filter(params: &Value, limit: usize, offset: usize) -> Result<MessageFilter> {
@@ -898,5 +904,14 @@ mod tests {
         let other = search_filter(&json!({"action": "get", "folder": "UNSEEN"}), 20, 0).unwrap();
         assert_eq!(other.folder, "UNSEEN");
         assert!(!other.unseen);
+
+        let all = search_filter(
+            &json!({"action": "list", "folder": "*", "unseen": true}),
+            20,
+            0,
+        )
+        .unwrap();
+        assert_eq!(all.folder, "*");
+        assert!(all.unseen);
     }
 }
