@@ -732,24 +732,39 @@ fn attach_snippets(session: &mut imap::Session<imap::Connection>, messages: &mut
     if set.is_empty() {
         return;
     }
-    let Ok(fetches) = session.uid_fetch(set, "(UID BODY.PEEK[TEXT]<0.1024>)") else {
-        return;
-    };
-    for fetch in fetches.iter() {
-        let Some(uid) = fetch.uid else {
+    for query in ["(UID BODY.PEEK[TEXT]<0.1024>)", "(UID BODY.PEEK[TEXT])"] {
+        let Ok(fetches) = session.uid_fetch(&set, query) else {
             continue;
         };
-        let Some(text) = fetch.text() else {
-            continue;
-        };
-        let snippet = message_text::snippet_from_bytes(text);
-        if let Some(message) = messages
-            .iter_mut()
-            .find(|message| message["uid"].as_u64() == Some(u64::from(uid)))
-        {
-            message["snippet"] = json!(snippet);
+        let mut found = false;
+        for fetch in fetches.iter() {
+            let Some(uid) = fetch.uid else {
+                continue;
+            };
+            let Some(text) = fetch.text() else {
+                continue;
+            };
+            found = true;
+            let snippet = message_text::snippet_from_bytes(snippet_prefix(text));
+            if let Some(message) = messages
+                .iter_mut()
+                .find(|message| message["uid"].as_u64() == Some(u64::from(uid)))
+            {
+                message["snippet"] = json!(snippet);
+            }
+        }
+        if found {
+            return;
         }
     }
+}
+
+fn snippet_prefix(text: &[u8]) -> &[u8] {
+    let mut end = text.len().min(1024);
+    while end > 0 && end < text.len() && text[end] & 0b1100_0000 == 0b1000_0000 {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 fn empty_fields() -> message_text::HeaderFields {
@@ -1511,6 +1526,10 @@ mod tests {
                 json!({"message_id": "", "folder": "INBOX", "uid": 3}),
             ],
         );
+        assert_eq!(snippet_prefix("ё".repeat(600).as_bytes()).len(), 1024);
+        let mut cut = vec![b'a'; 1023];
+        cut.extend_from_slice("ё".as_bytes());
+        assert_eq!(snippet_prefix(&cut).len(), 1023);
         assert_eq!(duplicate.len(), 2);
         assert_eq!(duplicate[0]["uid"], 2);
         assert_eq!(duplicate[1]["uid"], 3);
