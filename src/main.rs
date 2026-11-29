@@ -12,7 +12,7 @@ use std::sync::Arc;
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 #[derive(Parser)]
-#[command(name = "mcp-mail")]
+#[command(name = "mcp-mail", version)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,

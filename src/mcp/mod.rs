@@ -89,7 +89,7 @@ impl McpServer {
                     },
                     "serverInfo": {
                         "name": "mcp-mail",
-                        "version": "0.1.0"
+                        "version": env!("CARGO_PKG_VERSION")
                     }
                 }),
             ),
@@ -184,6 +184,10 @@ mod tests {
         let init_value: Value = serde_json::from_str(&init).unwrap();
         assert_eq!(init_value["id"], 1);
         assert_eq!(init_value["result"]["serverInfo"]["name"], "mcp-mail");
+        assert_eq!(
+            init_value["result"]["serverInfo"]["version"],
+            env!("CARGO_PKG_VERSION")
+        );
         assert!(init_value.get("error").is_none());
     }
 
