@@ -2,9 +2,14 @@ use anyhow::{anyhow, Context, Result};
 use imap::types::Flag;
 use imap::{ClientBuilder, ConnectionMode, TlsKind};
 use imap_proto::UidSetMember;
+use rustls_connector::rustls::{ClientConfig, RootCertStore};
+use rustls_connector::RustlsConnector;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::io::{self, ErrorKind};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
+use std::time::Duration;
 
 use crate::auth::{secret_for, AuthSecret, Xoauth2};
 use crate::config::models::{Account, ImapSecurity};
@@ -566,6 +571,242 @@ fn redact(client: &ImapClient, err: impl std::fmt::Display) -> String {
     client.secret.redact(&extra, err.to_string())
 }
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TlsProfile {
+    Default,
+    Tls12,
+}
+
+impl TlsProfile {
+    fn label(self) -> &'static str {
+        match self {
+            TlsProfile::Default => "default",
+            TlsProfile::Tls12 => "tls12",
+        }
+    }
+}
+
+enum AttemptError {
+    Transient(String),
+    Fatal(String),
+}
+
+#[derive(Debug)]
+struct AttemptRecord {
+    profile: TlsProfile,
+    addr: SocketAddr,
+    error: String,
+}
+
+#[derive(Debug)]
+enum ConnectFailure {
+    Fatal {
+        profile: TlsProfile,
+        addr: SocketAddr,
+        error: String,
+        prior: Vec<AttemptRecord>,
+    },
+    Exhausted(Vec<AttemptRecord>),
+}
+
+fn order_socket_addrs(mut addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    addrs.sort_by_key(|addr| if addr.is_ipv4() { 0 } else { 1 });
+    addrs
+}
+
+fn is_transient_connect_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::UnexpectedEof
+            | ErrorKind::BrokenPipe
+            | ErrorKind::TimedOut
+            | ErrorKind::ConnectionRefused
+    )
+}
+
+#[cfg(test)]
+fn dial_in_order(addrs: &[SocketAddr], timeout: Duration) -> io::Result<TcpStream> {
+    let mut errors = Vec::new();
+    for addr in addrs {
+        match TcpStream::connect_timeout(addr, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(err) if is_transient_connect_error(&err) => {
+                errors.push(format!("{addr}: {err}"));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        ErrorKind::ConnectionRefused,
+        if errors.is_empty() {
+            "no addresses".to_string()
+        } else {
+            errors.join("; ")
+        },
+    ))
+}
+
+fn first_tls_success<T, F>(addrs: &[SocketAddr], mut attempt: F) -> Result<T, ConnectFailure>
+where
+    F: FnMut(TlsProfile, SocketAddr) -> Result<T, AttemptError>,
+{
+    let mut prior = Vec::new();
+    for profile in [TlsProfile::Default, TlsProfile::Tls12] {
+        for addr in addrs {
+            match attempt(profile, *addr) {
+                Ok(value) => return Ok(value),
+                Err(AttemptError::Transient(error)) => {
+                    prior.push(AttemptRecord {
+                        profile,
+                        addr: *addr,
+                        error,
+                    });
+                }
+                Err(AttemptError::Fatal(error)) => {
+                    return Err(ConnectFailure::Fatal {
+                        profile,
+                        addr: *addr,
+                        error,
+                        prior,
+                    });
+                }
+            }
+        }
+    }
+    Err(ConnectFailure::Exhausted(prior))
+}
+
+fn format_attempt(record: &AttemptRecord) -> String {
+    format!(
+        "{} ({}): {}",
+        record.addr,
+        record.profile.label(),
+        record.error
+    )
+}
+
+fn format_connect_failure(host: &str, port: u16, failure: &ConnectFailure) -> String {
+    let detail = match failure {
+        ConnectFailure::Fatal {
+            profile,
+            addr,
+            error,
+            prior,
+        } => {
+            let mut parts: Vec<String> = prior.iter().map(format_attempt).collect();
+            parts.push(format!("{addr} ({}): {error}", profile.label()));
+            parts.join("; ")
+        }
+        ConnectFailure::Exhausted(attempts) => {
+            if attempts.is_empty() {
+                "no addresses".to_string()
+            } else {
+                attempts
+                    .iter()
+                    .map(format_attempt)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            }
+        }
+    };
+    format!("Failed to connect to {host}:{port}: {detail}")
+}
+
+fn native_root_store() -> io::Result<RootCertStore> {
+    let mut store = RootCertStore::empty();
+    for cert in rustls_connector::rustls_native_certs::load_native_certs()? {
+        let _ = store.add(cert);
+    }
+    Ok(store)
+}
+
+fn tls_connector(profile: TlsProfile, roots: RootCertStore) -> RustlsConnector {
+    let config = match profile {
+        TlsProfile::Default => ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+        TlsProfile::Tls12 => ClientConfig::builder_with_protocol_versions(&[
+            &rustls_connector::rustls::version::TLS12,
+        ])
+        .with_root_certificates(roots)
+        .with_no_client_auth(),
+    };
+    config.into()
+}
+
+fn imap_error_transient(err: &imap::Error) -> bool {
+    match err {
+        imap::Error::Io(io_err) => is_transient_connect_error(io_err),
+        imap::Error::RustlsHandshake(rustls_connector::HandshakeError::Failure(io_err)) => {
+            is_transient_connect_error(io_err)
+        }
+        imap::Error::ConnectionLost => true,
+        _ => false,
+    }
+}
+
+fn dial_and_handshake(
+    host: &str,
+    addr: SocketAddr,
+    connector: &RustlsConnector,
+) -> Result<imap::Client<imap::Connection>, AttemptError> {
+    let tcp = match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+        Ok(stream) => stream,
+        Err(err) if is_transient_connect_error(&err) => {
+            return Err(AttemptError::Transient(err.to_string()));
+        }
+        Err(err) => return Err(AttemptError::Fatal(err.to_string())),
+    };
+    let tls = match connector.connect(host, tcp) {
+        Ok(stream) => stream,
+        Err(rustls_connector::HandshakeError::Failure(err)) if is_transient_connect_error(&err) => {
+            return Err(AttemptError::Transient(format!("IO error: {err}")));
+        }
+        Err(err) => return Err(AttemptError::Fatal(err.to_string())),
+    };
+    let mut client = imap::Client::new(Box::new(tls) as imap::Connection);
+    match client.read_greeting() {
+        Ok(_) => Ok(client),
+        Err(err) if imap_error_transient(&err) => Err(AttemptError::Transient(err.to_string())),
+        Err(err) => Err(AttemptError::Fatal(err.to_string())),
+    }
+}
+
+fn resolve_imap_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+    let addrs = order_socket_addrs(
+        (host, port)
+            .to_socket_addrs()
+            .map_err(|err| anyhow!("Failed to connect to {host}:{port}: {err}"))?
+            .collect(),
+    );
+    if addrs.is_empty() {
+        return Err(anyhow!("Failed to connect to {host}:{port}: no addresses"));
+    }
+    Ok(addrs)
+}
+
+fn connect_implicit_tls(host: &str, port: u16) -> Result<imap::Client<imap::Connection>> {
+    let addrs = resolve_imap_addrs(host, port)?;
+    let roots =
+        native_root_store().map_err(|err| anyhow!("Failed to connect to {host}:{port}: {err}"))?;
+    let default_tls = tls_connector(TlsProfile::Default, roots.clone());
+    let tls12 = tls_connector(TlsProfile::Tls12, roots);
+    match first_tls_success(&addrs, |profile, addr| {
+        let connector = match profile {
+            TlsProfile::Default => &default_tls,
+            TlsProfile::Tls12 => &tls12,
+        };
+        dial_and_handshake(host, addr, connector)
+    }) {
+        Ok(client) => Ok(client),
+        Err(failure) => Err(anyhow!("{}", format_connect_failure(host, port, &failure))),
+    }
+}
+
 fn connect(client: &ImapClient) -> Result<imap::Session<imap::Connection>> {
     let account = &client.account;
     let host = account
@@ -575,16 +816,20 @@ fn connect(client: &ImapClient) -> Result<imap::Session<imap::Connection>> {
         .ok_or_else(|| anyhow!("IMAP host not configured"))?;
     let port = account.imap_port.unwrap_or(993);
     let mode = imap_connection_mode(account.imap_security.as_ref(), port);
-    let connection = ClientBuilder::new(host, port)
-        .tls_kind(TlsKind::Rust)
-        .mode(mode)
-        .connect()
-        .map_err(|err| {
-            anyhow!(
-                "Failed to connect to {host}:{port}: {}",
-                redact(client, err)
-            )
-        })?;
+    let connection = if mode == ConnectionMode::Tls {
+        connect_implicit_tls(host, port).map_err(|err| anyhow!("{}", redact(client, err)))?
+    } else {
+        ClientBuilder::new(host, port)
+            .tls_kind(TlsKind::Rust)
+            .mode(mode)
+            .connect()
+            .map_err(|err| {
+                anyhow!(
+                    "Failed to connect to {host}:{port}: {}",
+                    redact(client, err)
+                )
+            })?
+    };
     match &client.secret {
         AuthSecret::Password(password) => connection
             .login(&account.email, password)
@@ -1796,5 +2041,86 @@ mod tests {
         let text = redact(&ImapClient::new(account), "login failed for app-secret");
         assert!(!text.contains("app-secret"));
         assert!(text.contains("***"));
+    }
+
+    #[test]
+    fn ipv4_addresses_come_first() {
+        let v6: std::net::SocketAddr = "[2001:db8::1]:993".parse().unwrap();
+        let v4: std::net::SocketAddr = "192.0.2.1:993".parse().unwrap();
+        assert_eq!(order_socket_addrs(vec![v6, v4]), vec![v4, v6]);
+    }
+
+    #[test]
+    fn tls_fallback_retries_reset_then_uses_tls12() {
+        let first: std::net::SocketAddr = "192.0.2.1:993".parse().unwrap();
+        let second: std::net::SocketAddr = "192.0.2.2:993".parse().unwrap();
+        let mut calls = Vec::new();
+        let result = first_tls_success(&[first, second], |profile, addr| {
+            calls.push((profile, addr));
+            if profile == TlsProfile::Tls12 && addr == second {
+                Ok("connected")
+            } else {
+                Err(AttemptError::Transient("reset".to_string()))
+            }
+        });
+        assert_eq!(result.unwrap(), "connected");
+        assert_eq!(
+            calls,
+            vec![
+                (TlsProfile::Default, first),
+                (TlsProfile::Default, second),
+                (TlsProfile::Tls12, first),
+                (TlsProfile::Tls12, second),
+            ]
+        );
+    }
+
+    #[test]
+    fn tls_fallback_stops_on_certificate_error() {
+        let first: std::net::SocketAddr = "192.0.2.1:993".parse().unwrap();
+        let second: std::net::SocketAddr = "192.0.2.2:993".parse().unwrap();
+        let mut calls = 0;
+        let result: std::result::Result<&str, ConnectFailure> =
+            first_tls_success(&[first, second], |_profile, _addr| {
+                calls += 1;
+                if calls == 1 {
+                    Err(AttemptError::Transient("reset".to_string()))
+                } else {
+                    Err(AttemptError::Fatal("invalid certificate".to_string()))
+                }
+            });
+        match result {
+            Err(ConnectFailure::Fatal {
+                profile,
+                addr,
+                error,
+                prior,
+            }) => {
+                assert_eq!(profile, TlsProfile::Default);
+                assert_eq!(addr, second);
+                assert_eq!(error, "invalid certificate");
+                assert_eq!(prior.len(), 1);
+                assert_eq!(prior[0].addr, first);
+                assert_eq!(prior[0].profile, TlsProfile::Default);
+            }
+            Err(ConnectFailure::Exhausted(_)) => panic!("certificate error must stop the walk"),
+            Ok(_) => panic!("certificate error must stop the walk"),
+        }
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn dial_skips_closed_port() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let open = listener.local_addr().unwrap();
+        let closed = {
+            let temporary = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = temporary.local_addr().unwrap();
+            drop(temporary);
+            addr
+        };
+        let stream = dial_in_order(&[closed, open], std::time::Duration::from_secs(2)).unwrap();
+        assert_eq!(stream.peer_addr().unwrap().port(), open.port());
+        drop(listener.accept());
     }
 }

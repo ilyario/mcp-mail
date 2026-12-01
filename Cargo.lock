@@ -1002,6 +1002,7 @@ dependencies = [
  "mailparse",
  "mime_guess",
  "reqwest",
+ "rustls-connector",
  "serde",
  "serde_json",
  "sha2",
